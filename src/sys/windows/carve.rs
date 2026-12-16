@@ -11,10 +11,6 @@
 //! inheritance from above is cut. Everything else keeps the access it had.
 //! When the run ends, the path gets back the explicit ACEs it had before and
 //! inherits again.
-//!
-//! The same goes for the integrity label of writable paths: the container
-//! runs at low integrity, so for the run they get the low label, which lets
-//! it delete what the DACL lets it delete.
 
 use super::winutil::to_wide;
 use anyhow::Result;
@@ -40,7 +36,6 @@ use windows_sys::Win32::Security::GetAce;
 use windows_sys::Win32::Security::GetAclInformation;
 use windows_sys::Win32::Security::GetSecurityDescriptorControl;
 use windows_sys::Win32::Security::InitializeAcl;
-use windows_sys::Win32::Security::LABEL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::SE_DACL_PROTECTED;
 use windows_sys::Win32::Security::UNPROTECTED_DACL_SECURITY_INFORMATION;
@@ -239,101 +234,5 @@ impl Carve {
                 UNPROTECTED_DACL_SECURITY_INFORMATION,
             )
         }
-    }
-}
-
-const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 0x11;
-const SYSTEM_MANDATORY_LABEL_NO_WRITE_UP: u32 = 0x1;
-const OBJECT_INHERIT_ACE: u8 = 0x1;
-const CONTAINER_INHERIT_ACE: u8 = 0x2;
-/// S-1-16-4096, the low integrity level, as raw SID bytes.
-const LOW_LABEL_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x10, 0, 0];
-/// S-1-16-0, the untrusted integrity level.
-const UNTRUSTED_LABEL_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0];
-
-/// A path whose integrity label was lowered for one run;
-/// [`Relabel::restore`] takes the label off again.
-pub struct Relabel {
-    path: PathBuf,
-}
-
-unsafe fn write_label(path: &Path, aces: &[Vec<u8>]) -> Result<()> {
-    let mut buffer = unsafe { build_acl(aces)? };
-    let code = unsafe {
-        SetNamedSecurityInfoW(
-            to_wide(path).as_ptr(),
-            SE_FILE_OBJECT,
-            LABEL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            buffer.as_mut_ptr() as *mut ACL,
-        )
-    };
-    if code != ERROR_SUCCESS {
-        return Err(anyhow!("SetNamedSecurityInfoW (label) failed: {code}"));
-    }
-    Ok(())
-}
-
-/// Give `path`, and what it holds, the low integrity label for the run.
-///
-/// The container runs at low integrity, and Windows treats a file with no
-/// label as medium, which keeps the container from deleting it even where
-/// the DACL allows it. Returns `None` when the path already has a low or
-/// lower label.
-pub fn lower_label(path: &Path) -> Result<Option<Relabel>> {
-    let mut sd: *mut c_void = std::ptr::null_mut();
-    let mut sacl: *mut ACL = std::ptr::null_mut();
-    let code = unsafe {
-        GetNamedSecurityInfoW(
-            to_wide(path).as_ptr(),
-            SE_FILE_OBJECT,
-            LABEL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut sacl,
-            &mut sd,
-        )
-    };
-    let held = Dacl { sd, acl: sacl };
-    if code != ERROR_SUCCESS {
-        return Err(anyhow!("GetNamedSecurityInfoW (label) failed: {code}"));
-    }
-    let header = std::mem::size_of::<ACE_HEADER>() + 4;
-    let already_low = unsafe { aces(held.acl)? }.iter().any(|ace| {
-        ace[0] == SYSTEM_MANDATORY_LABEL_ACE_TYPE
-            && (ace[header..].starts_with(&LOW_LABEL_SID)
-                || ace[header..].starts_with(&UNTRUSTED_LABEL_SID))
-    });
-    drop(held);
-    if already_low {
-        return Ok(None);
-    }
-    let inherit = if path.is_dir() {
-        OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
-    } else {
-        0
-    };
-    let size = (header + LOW_LABEL_SID.len()) as u16;
-    let mut ace = vec![SYSTEM_MANDATORY_LABEL_ACE_TYPE, inherit];
-    ace.extend_from_slice(&size.to_le_bytes());
-    ace.extend_from_slice(&SYSTEM_MANDATORY_LABEL_NO_WRITE_UP.to_le_bytes());
-    ace.extend_from_slice(&LOW_LABEL_SID);
-    unsafe { write_label(path, &[ace])? };
-    Ok(Some(Relabel {
-        path: path.to_path_buf(),
-    }))
-}
-
-impl Relabel {
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Take the run's label off, so the path inherits its label again.
-    pub fn restore(&self) -> Result<()> {
-        unsafe { write_label(&self.path, &[]) }
     }
 }

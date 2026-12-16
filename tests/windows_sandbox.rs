@@ -146,6 +146,16 @@ fn delete_helper() {
     }
 }
 
+/// Asserts that `try_delete` failed on an access denial.
+fn assert_delete_denied(out: &Output) {
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("PermissionDenied"),
+        "expected an access denial, got stderr: {stderr}"
+    );
+}
+
 /// Runs `delete_helper` in the fixture's sandbox on `path`.
 fn try_delete(fx: &Fixture, path: &Path) -> Output {
     let exe = std::env::current_exe().unwrap();
@@ -225,8 +235,8 @@ fn hides_a_path_inside_a_bind() {
     let out = cmd_c(fx.roomwrap(), "dir /b secret");
     assert!(!stdout(&out).contains("key.txt"));
     let _ = cmd_c(fx.roomwrap(), "rmdir /s /q secret & move secret gone");
-    assert!(!try_delete(&fx, &key).status.success());
-    assert!(!try_delete(&fx, &fx.path("work/secret")).status.success());
+    assert_delete_denied(&try_delete(&fx, &key));
+    assert_delete_denied(&try_delete(&fx, &fx.path("work/secret")));
     assert_eq!(fs::read_to_string(&key).unwrap(), "secret-content");
 }
 
@@ -247,7 +257,7 @@ fn refuses_writes_and_deletes_outside_binds() {
             quoted(&fx.path("outside"))
         ),
     );
-    assert!(!try_delete(&fx, &existing).status.success());
+    assert_delete_denied(&try_delete(&fx, &existing));
     assert_eq!(fs::read_to_string(&existing).unwrap(), "outside-content");
 }
 
@@ -265,8 +275,8 @@ fn refuses_writes_and_deletes_in_a_read_only_bind_inside_a_bind() {
         "echo changed>> locked\\keep.txt & del /q locked\\keep.txt & \
          move locked\\keep.txt moved.txt & rmdir /s /q locked & move locked gone",
     );
-    assert!(!try_delete(&fx, &keep).status.success());
-    assert!(!try_delete(&fx, &fx.path("work/locked")).status.success());
+    assert_delete_denied(&try_delete(&fx, &keep));
+    assert_delete_denied(&try_delete(&fx, &fx.path("work/locked")));
     assert_eq!(fs::read_to_string(&keep).unwrap(), "locked");
 }
 
@@ -284,7 +294,7 @@ fn refuses_writes_and_deletes_in_a_read_only_bind() {
         fx.roomwrap(),
         &format!("echo changed>> {0} & del /q {0}", quoted(&data)),
     );
-    assert!(!try_delete(&fx, &data).status.success());
+    assert_delete_denied(&try_delete(&fx, &data));
     assert_eq!(fs::read_to_string(&data).unwrap(), "data-content");
     assert!(!fx.path("data/new.txt").exists());
 }
@@ -385,32 +395,6 @@ fn gives_each_run_its_own_temp_dir() {
 }
 
 /// Not a check: prints what the container sees, to debug CI failures.
-#[test]
-fn diagnostics() {
-    let fx = Fixture::new("diag");
-    let host = |args: &[&str]| {
-        let out = Command::new("icacls").args(args).output().unwrap();
-        show(&format!("host: icacls {args:?}"), &out);
-    };
-    fs::write(fx.path("work/f5.txt"), "old").unwrap();
-    let dir = fx.path("outside/aapm");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("f.txt"), "old").unwrap();
-    host(&[dir.to_str().unwrap(), "/grant", "*S-1-15-2-1:(OI)(CI)M"]);
-    for script in [
-        "node -e \"require('fs').unlinkSync('f5.txt')\"".to_string(),
-        format!(
-            "powershell -NoProfile -Command \"[IO.File]::Delete('{}')\"",
-            dir.join("f.txt").display()
-        ),
-        "dir C:\\ & vol C:".to_string(),
-    ] {
-        let _ = cmd_c(fx.roomwrap(), &script);
-    }
-    eprintln!("exists work/f5.txt: {}", fx.path("work/f5.txt").exists());
-    eprintln!("exists outside/aapm/f.txt: {}", dir.join("f.txt").exists());
-}
-
 #[test]
 fn sets_and_removes_environment_variables() {
     let fx = Fixture::new("env");

@@ -105,7 +105,6 @@ fn setup_error(what: &str, path: &Path, e: anyhow::Error) -> Error {
 #[derive(Default)]
 struct RunAcls {
     carves: Vec<carve::Carve>,
-    labels: Vec<carve::Relabel>,
 }
 
 impl Drop for RunAcls {
@@ -118,31 +117,14 @@ impl Drop for RunAcls {
                 );
             }
         }
-        for l in self.labels.iter().rev() {
-            if let Err(e) = l.restore() {
-                eprintln!(
-                    "roomwrap: warning: could not restore the integrity label of {}: {e:#}",
-                    l.path().display()
-                );
-            }
-        }
     }
 }
 
-/// Give writable paths the low integrity label, and cut hidden paths, and
-/// read-only paths under a writable rule, out of the ACEs they inherit for
-/// this run's capabilities.
+/// Cut hidden paths, and read-only paths under a writable rule, out of the
+/// ACEs they inherit for this run's capabilities.
 fn run_acls(rules: &[(PathBuf, Access)], caps: &[Sid]) -> Result<RunAcls, Error> {
     let sids: Vec<*mut c_void> = caps.iter().map(Sid::as_ptr).collect();
     let mut acls = RunAcls::default();
-    for (path, access) in rules {
-        if *access == Access::ReadWrite
-            && let Some(l) =
-                carve::lower_label(path).map_err(|e| setup_error("lower the label", path, e))?
-        {
-            acls.labels.push(l);
-        }
-    }
     for (path, access) in rules {
         let needed = match access {
             Access::Hidden => rules

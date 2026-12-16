@@ -122,10 +122,6 @@ On other platforms the crate compiles but `run` returns `Error::Unsupported`.
   the entries for this run's capabilities: its inherited entries are copied
   in as its own, minus those, and inheritance is cut. When the run ends it
   gets back the entries it had and inherits again.
-- The container runs at low integrity, and Windows treats an unlabeled file
-  as medium, which stops the container from deleting files even where the
-  entries allow it. So `--bind` paths get the low integrity label for the run,
-  taken off again when it ends.
 - No network capability means no network.
 - A **job object** kills the whole process tree when the command exits.
 
@@ -138,6 +134,10 @@ Some low-level helpers come from OpenAI Codex's Windows sandbox; see
   `localhost` unless an administrator exempts it
   (`CheckNetIsolation LoopbackExempt`), and a fresh container per run cannot
   be exempted ahead of time.
+- **cmd's `del` fails in an app container**, even where deleting is allowed
+  (we see this with full permissions granted). Programs that delete through
+  the Windows API (git, cargo, .NET, PowerShell's `[IO.File]::Delete`,
+  `rmdir`, renames) work.
 - **Processes are visible.** Windows has no PID namespace. The command can
   list other processes but cannot open or signal yours, because they don't
   grant the container any access.
@@ -150,12 +150,12 @@ Some low-level helpers come from OpenAI Codex's Windows sandbox; see
   your profile (for example `%USERPROFILE%\.cargo\bin`) only run when bound
   with `--ro-bind`.
 - **One run at a time per hidden or read-only carve-out.** The cut-off
-  inheritance and the low label are undone when a run ends, so two runs at
-  once that hide or bind the same paths can undo each other's changes early.
+  inheritance is undone when a run ends, so two runs at once that hide the
+  same path inside a bind can undo each other's change early.
 - If roomwrap is killed during a run, the container stays behind (it matches
-  no future run), and so may the cut-off inheritance of a hidden or read-only
-  path and the low label of a bind. `icacls PATH /inheritance:e` and
-  `icacls PATH /setintegritylevel M` put those back.
+  no future run), and so may the cut-off inheritance of a hidden or
+  read-only path inside a bind. `icacls PATH /inheritance:e` turns
+  inheritance back on.
 
 ## Building
 

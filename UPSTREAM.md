@@ -25,7 +25,7 @@ local code, so it builds with no Codex crate at all.
 
 | roomwrap file | Upstream file | Changes |
 |---|---|---|
-| `src/sys/windows/acl.rs` | `src/acl.rs` | Kept write grants and deny ACEs; dropped owner and null-device helpers; added read grants, single-file grants, a deny-all ACE for hidden paths, and a revocation that also removes deny ACEs. |
+| `src/sys/windows/acl.rs` | `src/acl.rs` | Kept the write grants; dropped the deny ACEs (Windows ignores them in the app container check) and the owner and standard-user helpers; added read grants, single-file grants, a revocation that removes a capability's explicit ACEs, and an error-reporting null-device grant. |
 | `src/sys/windows/proc_thread_attr.rs` | `src/proc_thread_attr.rs` | Kept handle-list and job-list attributes; dropped pseudoconsole and desktop app policy; added the app container (security capabilities) attribute. |
 | `src/sys/windows/winutil.rs` | `src/winutil.rs`, `src/cmd_script.rs` | Kept wide strings, argument quoting and error text; extended the `cmd /c SCRIPT` rule to accept switches before `/c`; dropped the account helpers. |
 
