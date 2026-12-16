@@ -1,0 +1,45 @@
+[package]
+name = "roomwrap"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MPL-2.0 AND Apache-2.0"
+description = "Run a command confined on Windows: writes only where you allow, in the spirit of bubblewrap"
+repository = "https://github.com/matmoreirag/roomwrap"
+readme = "README.md"
+keywords = ["sandbox", "windows", "bubblewrap", "security", "agents"]
+categories = ["command-line-utilities", "os::windows-apis"]
+publish = false
+
+[lib]
+name = "roomwrap"
+path = "src/lib.rs"
+
+[[bin]]
+name = "roomwrap"
+path = "src/main.rs"
+
+[dependencies]
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+anyhow = "1"
+dunce = "1.0.4"
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_JobObjects",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+]
+
+[profile.release]
+lto = true
+codegen-units = 1
