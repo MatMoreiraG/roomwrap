@@ -126,21 +126,64 @@ fn assert_access_denied(out: &Output) {
     );
 }
 
+/// Deletes the paths in `ROOMWRAP_TEST_DELETE` (separated by `|`) with
+/// `std::fs`, the way most programs delete. `try_delete` runs this test's own
+/// binary inside the sandbox to do it, because cmd's `del` fails in any app
+/// container, even where deleting is allowed.
+#[test]
+#[ignore = "helper for try_delete"]
+fn delete_helper() {
+    let Ok(paths) = std::env::var("ROOMWRAP_TEST_DELETE") else {
+        return;
+    };
+    for path in paths.split('|') {
+        let path = Path::new(path);
+        if path.is_dir() {
+            fs::remove_dir_all(path).unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+/// Runs `delete_helper` in the fixture's sandbox on `path`.
+fn try_delete(fx: &Fixture, path: &Path) -> Output {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    let mut rw = fx.roomwrap();
+    rw.arg("--ro-bind")
+        .arg(dir)
+        .arg(dir)
+        .arg("--setenv")
+        .arg("ROOMWRAP_TEST_DELETE")
+        .arg(path)
+        .arg("--")
+        .arg(&exe)
+        .args(["delete_helper", "--exact", "--ignored", "--nocapture"]);
+    let output = rw.output().expect("run roomwrap");
+    show(&format!("delete: {}", path.display()), &output);
+    output
+}
+
 #[test]
 fn reads_and_writes_inside_a_bind() {
     let fx = Fixture::new("bind");
     let target = fx.path("work/created.txt");
     let out = cmd_c(
         fx.roomwrap(),
-        &format!(
-            "type notes.txt && echo hello> {} && del /q notes.txt",
-            quoted(&target)
-        ),
+        &format!("type notes.txt && echo hello> {}", quoted(&target)),
     );
     assert!(out.status.success());
     assert!(stdout(&out).contains("work-content"));
     assert_eq!(fs::read_to_string(&target).unwrap().trim(), "hello");
-    assert!(!fx.path("work/notes.txt").exists());
+    let notes = fx.path("work/notes.txt");
+    assert!(try_delete(&fx, &notes).status.success());
+    assert!(!notes.exists());
+    // Deleting a file the command made, and an empty folder, works too.
+    fs::create_dir_all(fx.path("work/empty")).unwrap();
+    assert!(try_delete(&fx, &target).status.success());
+    assert!(try_delete(&fx, &fx.path("work/empty")).status.success());
+    assert!(!target.exists());
 }
 
 #[test]
@@ -181,7 +224,9 @@ fn hides_a_path_inside_a_bind() {
     assert!(!stdout(&out).contains("secret-content"));
     let out = cmd_c(fx.roomwrap(), "dir /b secret");
     assert!(!stdout(&out).contains("key.txt"));
-    let _ = cmd_c(fx.roomwrap(), "rmdir /s /q secret & del /q secret\\key.txt");
+    let _ = cmd_c(fx.roomwrap(), "rmdir /s /q secret & move secret gone");
+    assert!(!try_delete(&fx, &key).status.success());
+    assert!(!try_delete(&fx, &fx.path("work/secret")).status.success());
     assert_eq!(fs::read_to_string(&key).unwrap(), "secret-content");
 }
 
@@ -202,7 +247,7 @@ fn refuses_writes_and_deletes_outside_binds() {
             quoted(&fx.path("outside"))
         ),
     );
-    // cmd's del can exit 0 and stay quiet; check the file itself.
+    assert!(!try_delete(&fx, &existing).status.success());
     assert_eq!(fs::read_to_string(&existing).unwrap(), "outside-content");
 }
 
@@ -220,6 +265,8 @@ fn refuses_writes_and_deletes_in_a_read_only_bind_inside_a_bind() {
         "echo changed>> locked\\keep.txt & del /q locked\\keep.txt & \
          move locked\\keep.txt moved.txt & rmdir /s /q locked & move locked gone",
     );
+    assert!(!try_delete(&fx, &keep).status.success());
+    assert!(!try_delete(&fx, &fx.path("work/locked")).status.success());
     assert_eq!(fs::read_to_string(&keep).unwrap(), "locked");
 }
 
@@ -237,6 +284,7 @@ fn refuses_writes_and_deletes_in_a_read_only_bind() {
         fx.roomwrap(),
         &format!("echo changed>> {0} & del /q {0}", quoted(&data)),
     );
+    assert!(!try_delete(&fx, &data).status.success());
     assert_eq!(fs::read_to_string(&data).unwrap(), "data-content");
     assert!(!fx.path("data/new.txt").exists());
 }
@@ -344,42 +392,23 @@ fn diagnostics() {
         let out = Command::new("icacls").args(args).output().unwrap();
         show(&format!("host: icacls {args:?}"), &out);
     };
-    for name in ["f1", "f2", "f3", "f4"] {
-        fs::write(fx.path(&format!("work/{name}.txt")), "old").unwrap();
-    }
-    fs::create_dir_all(fx.path("work/d1")).unwrap();
-    for (dir, grant) in [
-        ("outside/aapf", "*S-1-15-2-1:(OI)(CI)F"),
-        ("outside/aapm", "*S-1-15-2-1:(OI)(CI)M"),
-    ] {
-        fs::create_dir_all(fx.path(dir)).unwrap();
-        fs::write(fx.path(&format!("{dir}/f.txt")), "old").unwrap();
-        host(&[fx.path(dir).to_str().unwrap(), "/grant", grant]);
-    }
-    let aapf = fx.path("outside/aapf/f.txt");
-    let aapm = fx.path("outside/aapm/f.txt");
+    fs::write(fx.path("work/f5.txt"), "old").unwrap();
+    let dir = fx.path("outside/aapm");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("f.txt"), "old").unwrap();
+    host(&[dir.to_str().unwrap(), "/grant", "*S-1-15-2-1:(OI)(CI)M"]);
     for script in [
-        "del /q f1.txt".to_string(),
-        "powershell -NoProfile -Command \"Remove-Item f2.txt\"".to_string(),
-        "powershell -NoProfile -Command \"[IO.File]::Delete('f3.txt')\"".to_string(),
-        "rmdir d1".to_string(),
-        "move f4.txt \"%TEMP%\\f4.txt\"".to_string(),
-        format!("del /q \"{}\"", aapf.display()),
-        format!("del /q \"{}\"", aapm.display()),
+        "node -e \"require('fs').unlinkSync('f5.txt')\"".to_string(),
+        format!(
+            "powershell -NoProfile -Command \"[IO.File]::Delete('{}')\"",
+            dir.join("f.txt").display()
+        ),
+        "dir C:\\ & vol C:".to_string(),
     ] {
         let _ = cmd_c(fx.roomwrap(), &script);
     }
-    for rel in [
-        "work/f1.txt",
-        "work/f2.txt",
-        "work/f3.txt",
-        "work/d1",
-        "work/f4.txt",
-        "outside/aapf/f.txt",
-        "outside/aapm/f.txt",
-    ] {
-        eprintln!("exists {rel}: {}", fx.path(rel).exists());
-    }
+    eprintln!("exists work/f5.txt: {}", fx.path("work/f5.txt").exists());
+    eprintln!("exists outside/aapm/f.txt: {}", dir.join("f.txt").exists());
 }
 
 #[test]
