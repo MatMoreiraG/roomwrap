@@ -22,10 +22,11 @@ const ROOMWRAP_FAILURE: u8 = 125;
 const USAGE: &str = "\
 usage: roomwrap [OPTIONS...] [--] COMMAND [ARGS...]
 
-Run COMMAND in a Windows app container. Like a fresh bwrap sandbox, it
-starts with access to none of your files (Windows itself stays readable);
-it can use only what the options below give it. Everything it starts is
-killed when it exits. No administrator rights needed.
+Run COMMAND in a fresh Windows app container. Like a new bwrap sandbox, it
+starts with access to none of your files (Windows itself stays readable)
+and uses only what the options below give it. TEMP and TMP point to the
+container's own folder, deleted after the run, and everything the command
+starts is killed when it exits. No administrator rights needed.
 
 bubblewrap options (SRC and DEST must be the same path; Windows can't remap):
   --bind SRC DEST          read and write SRC
@@ -50,10 +51,8 @@ bubblewrap options (SRC and DEST must be the same path; Windows can't remap):
 roomwrap options:
   --hide PATH              same as --tmpfs PATH
   --profile NAME           app container and grants to use (default: default)
-  --no-private-tmp         keep TEMP/TMP instead of a private temp directory
   --revoke                 with the same path options and no COMMAND: remove
-                           the ACL entries runs left on those paths and the
-                           profile's app container, then exit
+                           the ACL entries runs left on those paths, then exit
   -h, --help               show this help
   --version                show the version
 
@@ -203,7 +202,6 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
             }
             "--die-with-parent" => {}
             "--profile" => policy = policy.profile(value(&mut iter, flag)?),
-            "--no-private-tmp" => policy = policy.private_tmp(false),
             "--revoke" => revoke = true,
             _ if flag.starts_with("--") => {
                 let Some((values, how)) = fallback(flag) else {
@@ -459,8 +457,8 @@ mod tests {
     #[test]
     fn revoke_takes_the_same_rules() {
         assert_eq!(
-            action(&["--revoke", "--bind", "x", "x", "--no-private-tmp"]),
-            Action::Revoke(Policy::new().bind("x").private_tmp(false))
+            action(&["--revoke", "--bind", "x", "x"]),
+            Action::Revoke(Policy::new().bind("x"))
         );
     }
 

@@ -8,7 +8,8 @@
 // (grants, deny ACEs and revocation), removed the owner, null-device and
 // standard-user checks, added read grants, grant-for-file variants and a
 // deny-all ACE for hidden paths, folded the deny-write and deny-read checks
-// into one helper, and adapted the imports to this crate.
+// into one helper, made the null-device grant report errors, and adapted the
+// imports to this crate.
 
 // Upstream builds this code with the same allowance (Rust 2024 edition).
 #![allow(unsafe_op_in_unsafe_fn)]
@@ -22,9 +23,12 @@ use std::fs::OpenOptions;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
+use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::HLOCAL;
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::ACCESS_ALLOWED_ACE;
 use windows_sys::Win32::Security::ACCESS_DENIED_ACE;
@@ -39,6 +43,7 @@ use windows_sys::Win32::Security::Authorization::EXPLICIT_ACCESS_W;
 use windows_sys::Win32::Security::Authorization::GRANT_ACCESS;
 use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
 use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
+use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
 use windows_sys::Win32::Security::Authorization::SET_ACCESS;
 use windows_sys::Win32::Security::Authorization::SetEntriesInAclW;
 use windows_sys::Win32::Security::Authorization::SetNamedSecurityInfoW;
@@ -53,9 +58,11 @@ use windows_sys::Win32::Security::GetAce;
 use windows_sys::Win32::Security::GetAclInformation;
 use windows_sys::Win32::Security::InitializeAcl;
 use windows_sys::Win32::Security::MapGenericMask;
+use windows_sys::Win32::Storage::FileSystem::CreateFileW;
 use windows_sys::Win32::Storage::FileSystem::DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 use windows_sys::Win32::Storage::FileSystem::FILE_APPEND_DATA;
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows_sys::Win32::Storage::FileSystem::FILE_DELETE_CHILD;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_EXECUTE;
@@ -68,6 +75,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
 use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA;
 use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_EA;
+use windows_sys::Win32::Storage::FileSystem::OPEN_EXISTING;
 use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
 use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
 use windows_sys::Win32::Storage::FileSystem::WRITE_OWNER;
@@ -800,4 +808,90 @@ pub unsafe fn ensure_allow_write_ace_on_file(path: &Path, sid: *mut c_void) -> R
         SET_ACCESS,
         0,
     )
+}
+
+/// Grants read and write on the null device (`NUL`) to the given SID, so the
+/// command can redirect output to it. The device's security descriptor lives
+/// in memory, so the grant lasts until Windows restarts.
+///
+/// # Safety
+/// Caller must ensure `psid` is a valid SID pointer.
+pub unsafe fn allow_null_device(psid: *mut c_void) -> Result<()> {
+    let h = CreateFileW(
+        to_wide(r"\\.\NUL").as_ptr(),
+        READ_CONTROL | WRITE_DAC,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        std::ptr::null_mut(),
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        std::ptr::null_mut(),
+    );
+    if h.is_null() || h == INVALID_HANDLE_VALUE {
+        return Err(anyhow!(
+            "open NUL for an ACL update: error {}",
+            GetLastError()
+        ));
+    }
+    let mut p_sd: *mut c_void = std::ptr::null_mut();
+    let mut p_dacl: *mut ACL = std::ptr::null_mut();
+    let mut p_new_dacl: *mut ACL = std::ptr::null_mut();
+    let result = (|| -> Result<()> {
+        let code = GetSecurityInfo(
+            h,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut p_dacl,
+            std::ptr::null_mut(),
+            &mut p_sd,
+        );
+        if code != ERROR_SUCCESS {
+            return Err(anyhow!("read the ACL of NUL: {code}"));
+        }
+        if dacl_mask_allows(
+            p_dacl,
+            &[psid],
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            /*require_all_bits*/ true,
+        ) {
+            return Ok(());
+        }
+        let mut explicit: EXPLICIT_ACCESS_W = std::mem::zeroed();
+        explicit.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
+        explicit.grfAccessMode = SET_ACCESS;
+        explicit.grfInheritance = 0;
+        explicit.Trustee = TRUSTEE_W {
+            pMultipleTrustee: std::ptr::null_mut(),
+            MultipleTrusteeOperation: 0,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_UNKNOWN,
+            ptstrName: psid as *mut u16,
+        };
+        let code = SetEntriesInAclW(1, &explicit, p_dacl, &mut p_new_dacl);
+        if code != ERROR_SUCCESS {
+            return Err(anyhow!("SetEntriesInAclW for NUL: {code}"));
+        }
+        let code = SetSecurityInfo(
+            h,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            p_new_dacl,
+            std::ptr::null_mut(),
+        );
+        if code != ERROR_SUCCESS {
+            return Err(anyhow!("update the ACL of NUL: {code}"));
+        }
+        Ok(())
+    })();
+    if !p_new_dacl.is_null() {
+        LocalFree(p_new_dacl as HLOCAL);
+    }
+    if !p_sd.is_null() {
+        LocalFree(p_sd as HLOCAL);
+    }
+    CloseHandle(h);
+    result
 }

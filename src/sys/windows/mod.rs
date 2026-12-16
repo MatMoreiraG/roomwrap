@@ -11,11 +11,14 @@
 //! starts with access to none of them.
 //!
 //! Each rule gets its own capability, derived from the profile, the kind of
-//! rule and the path, and an ACE for that capability on the path: an
-//! inheritable allow for `--bind` and `--ro-bind`, an inheritable deny for a
-//! read-only path inside a writable one and for a hidden path. The container
-//! holds exactly the capabilities of this run's rules, so ACEs left by runs
-//! with other rules have no effect on it.
+//! rule and the path, and an inheritable allow ACE for that capability on the
+//! path. The container holds exactly the capabilities of this run's rules,
+//! so ACEs left by runs with other rules have no effect on it.
+//!
+//! Windows ignores deny ACEs for capabilities in the container check, so a
+//! read-only path inside a writable one and a hidden path get their deny ACE
+//! for the run's own container SID instead. Every run gets a fresh container,
+//! and those ACEs are removed when it ends.
 //!
 //! The network is cut off by leaving out the network capabilities.
 
@@ -39,6 +42,7 @@ use crate::policy::CapKind;
 use crate::policy::capability_name;
 use crate::policy::path_key;
 use appcontainer::Sid;
+use sha2::Digest;
 
 fn capability(profile: &str, kind: CapKind, path: &Path) -> Result<Sid, Error> {
     Sid::capability(&capability_name(profile, kind, &path_key(path)))
@@ -95,9 +99,48 @@ fn setup_error(what: &str, path: &Path, e: anyhow::Error) -> Error {
     Error::Setup(format!("{what} on {}: {e:#}", path.display()))
 }
 
+/// Deny ACEs for one run's container SID, removed when dropped.
+struct RunDenies<'a> {
+    container: &'a Sid,
+    paths: Vec<PathBuf>,
+}
+
+impl RunDenies<'_> {
+    fn add(&mut self, path: &Path, all: bool) -> Result<(), Error> {
+        let psid = self.container.as_ptr();
+        unsafe {
+            if all {
+                acl::add_deny_all_ace(path, psid)
+            } else {
+                acl::add_deny_write_ace(path, psid)
+            }
+        }
+        .map_err(|e| setup_error(if all { "hide" } else { "deny write" }, path, e))?;
+        self.paths.push(path.to_path_buf());
+        Ok(())
+    }
+}
+
+impl Drop for RunDenies<'_> {
+    fn drop(&mut self) {
+        for path in self.paths.iter().rev() {
+            if let Err(e) = unsafe { acl::remove_explicit_aces(path, self.container.as_ptr()) } {
+                eprintln!(
+                    "roomwrap: warning: could not remove a deny entry from {}: {e:#}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
 /// Put each rule's ACEs in place and return the capabilities the container
 /// must hold.
-fn prepare(profile: &str, rules: &[(PathBuf, Access)]) -> Result<Vec<Sid>, Error> {
+fn prepare(
+    profile: &str,
+    rules: &[(PathBuf, Access)],
+    denies: &mut RunDenies<'_>,
+) -> Result<Vec<Sid>, Error> {
     let mut caps = Vec::new();
     for (path, access) in rules {
         let sid = capability(profile, CapKind::of(*access), path)?;
@@ -123,10 +166,12 @@ fn prepare(profile: &str, rules: &[(PathBuf, Access)]) -> Result<Vec<Sid>, Error
                     if writable_above(rules, path) {
                         acl::add_deny_write_ace(path, psid)
                             .map_err(|e| setup_error("deny write", path, e))?;
+                        denies.add(path, false)?;
                     }
                 }
                 Access::Hidden => {
                     acl::add_deny_all_ace(path, psid).map_err(|e| setup_error("hide", path, e))?;
+                    denies.add(path, true)?;
                 }
             }
         }
@@ -135,34 +180,32 @@ fn prepare(profile: &str, rules: &[(PathBuf, Access)]) -> Result<Vec<Sid>, Error
     Ok(caps)
 }
 
-/// A temp directory for one run, removed when dropped.
-struct PrivateTmp {
-    path: PathBuf,
+/// A fresh app container for one run, deleted when dropped.
+struct Container {
+    name: String,
     sid: Sid,
 }
 
-impl PrivateTmp {
-    fn create(profile: &str) -> Result<Self, Error> {
-        let base = std::env::temp_dir().join("roomwrap");
+impl Container {
+    fn create(policy: &Policy) -> Result<Self, Error> {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or_default();
-        let dir = base.join(format!("{profile}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| Error::Setup(format!("create temp dir {}: {e}", dir.display())))?;
-        let path = dunce::canonicalize(&dir)
-            .map_err(|e| Error::Setup(format!("resolve temp dir {}: {e}", dir.display())))?;
-        let sid = capability(profile, CapKind::Temp, &path)?;
-        unsafe { acl::ensure_allow_write_aces(&path, &[sid.as_ptr()]) }
-            .map_err(|e| setup_error("grant read-write", &path, e))?;
-        Ok(Self { path, sid })
+        let seed = format!("{}-{nanos}", std::process::id());
+        let digest = sha2::Sha256::digest(seed.as_bytes());
+        let run_id: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+        let name = policy.container_name(&run_id);
+        let sid = Sid::container(&name)?;
+        Ok(Self { name, sid })
     }
 }
 
-impl Drop for PrivateTmp {
+impl Drop for Container {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        if let Err(e) = appcontainer::delete_container(&self.name) {
+            eprintln!("roomwrap: warning: {e}");
+        }
     }
 }
 
@@ -174,13 +217,9 @@ fn system_root() -> PathBuf {
 
 /// The directory to start in. An explicit one must not be hidden. Without
 /// one, the current directory is used when a rule lets the command in,
-/// otherwise the private temp directory or the Windows directory, the way
-/// bubblewrap falls back when the current directory is not in the sandbox.
-fn working_dir(
-    command: &Command,
-    rules: &[(PathBuf, Access)],
-    tmp: Option<&PrivateTmp>,
-) -> Result<PathBuf, Error> {
+/// otherwise the Windows directory, the way bubblewrap falls back when the
+/// current directory is not in the sandbox.
+fn working_dir(command: &Command, rules: &[(PathBuf, Access)]) -> Result<PathBuf, Error> {
     if let Some(dir) = &command.cwd {
         let dir = dunce::canonicalize(dir)
             .map_err(|e| Error::InvalidPolicy(format!("--chdir {}: {e}", dir.display())))?;
@@ -200,23 +239,24 @@ fn working_dir(
     {
         return Ok(dir);
     }
-    Ok(match tmp {
-        Some(tmp) => tmp.path.clone(),
-        None => system_root(),
-    })
+    Ok(system_root())
 }
+
+/// Capability that opens the null device to every roomwrap container.
+const NUL_CAPABILITY: &str = "roomwrap.device.nul";
 
 pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error> {
     let rules = resolve_rules(policy)?;
-    let rule_caps = prepare(&policy.profile, &rules)?;
-    let tmp = if policy.private_tmp {
-        Some(PrivateTmp::create(&policy.profile)?)
-    } else {
-        None
+    let cwd = working_dir(command, &rules)?;
+    let container = Container::create(policy)?;
+    let mut denies = RunDenies {
+        container: &container.sid,
+        paths: Vec::new(),
     };
-    let cwd = working_dir(command, &rules, tmp.as_ref())?;
+    let rule_caps = prepare(&policy.profile, &rules, &mut denies)?;
 
-    let container = Sid::container(&policy.container_name())?;
+    let nul = Sid::capability(NUL_CAPABILITY)?;
+    unsafe { acl::allow_null_device(nul.as_ptr()) }.map_err(|e| Error::Setup(format!("{e:#}")))?;
     let network: Vec<Sid> = match policy.network {
         Network::Allow => appcontainer::NETWORK_CAPABILITIES
             .iter()
@@ -225,22 +265,15 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
         Network::Deny => Vec::new(),
     };
     let mut caps: Vec<*mut c_void> = rule_caps.iter().map(Sid::as_ptr).collect();
-    if let Some(tmp) = &tmp {
-        caps.push(tmp.sid.as_ptr());
-    }
+    caps.push(nul.as_ptr());
     caps.extend(network.iter().map(Sid::as_ptr));
 
-    let mut env = command.environment(std::env::vars().collect());
-    if let Some(tmp) = &tmp {
-        let dir = tmp.path.to_string_lossy().into_owned();
-        env.retain(|(k, _)| !k.eq_ignore_ascii_case("TEMP") && !k.eq_ignore_ascii_case("TMP"));
-        env.push(("TEMP".to_string(), dir.clone()));
-        env.push(("TMP".to_string(), dir));
-    }
-
-    let code =
-        unsafe { spawn::run_in_container(container.as_ptr(), &caps, &command.argv, &cwd, &env) };
-    drop(tmp);
+    let env = command.environment(std::env::vars().collect());
+    let code = unsafe {
+        spawn::run_in_container(container.sid.as_ptr(), &caps, &command.argv, &cwd, &env)
+    };
+    drop(denies);
+    drop(container);
     code
 }
 
@@ -258,9 +291,6 @@ pub(crate) fn revoke(policy: &Policy) -> Result<(), Error> {
         if let Err(e) = result {
             failures.push(e.to_string());
         }
-    }
-    if let Err(e) = appcontainer::delete_container(&policy.container_name()) {
-        failures.push(e.to_string());
     }
     if failures.is_empty() {
         Ok(())

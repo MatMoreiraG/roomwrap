@@ -267,8 +267,6 @@ fn curl(mut roomwrap: Command) -> Output {
         "-sS",
         "--max-time",
         "20",
-        "-o",
-        "NUL",
         "-I",
         "https://www.microsoft.com/",
     ]);
@@ -292,6 +290,15 @@ fn network_is_on_by_default() {
     let fx = Fixture::new("net");
     let out = curl(fx.roomwrap());
     assert_eq!(out.status.code(), Some(0));
+    assert!(stdout(&out).contains("HTTP/"));
+}
+
+#[test]
+fn can_write_to_nul() {
+    let fx = Fixture::new("nul");
+    let out = cmd_c(fx.roomwrap(), "echo discarded> NUL && echo after");
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("after"));
 }
 
 #[test]
@@ -302,16 +309,41 @@ fn passes_the_exit_code_through() {
 }
 
 #[test]
-fn gives_a_private_writable_temp_dir() {
+fn gives_each_run_its_own_temp_dir() {
     let fx = Fixture::new("temp");
-    let out = cmd_c(
-        fx.roomwrap(),
-        "echo tmp> \"%TEMP%\\probe.txt\" && type \"%TEMP%\\probe.txt\" && echo %TEMP%",
+    let script = "echo tmp> \"%TEMP%\\probe.txt\" && type \"%TEMP%\\probe.txt\" && echo [%TEMP%]";
+    let first = cmd_c(fx.roomwrap(), script);
+    let second = cmd_c(fx.roomwrap(), script);
+    let temp_of = |out: &Output| {
+        assert!(out.status.success());
+        let text = stdout(out);
+        assert!(text.contains("tmp"));
+        let start = text.find('[').unwrap() + 1;
+        let end = text.find(']').unwrap();
+        PathBuf::from(&text[start..end])
+    };
+    let (a, b) = (temp_of(&first), temp_of(&second));
+    assert_ne!(a, b, "two runs shared a temp dir");
+    assert!(
+        a.to_string_lossy().contains("rw.rwt-temp."),
+        "{}",
+        a.display()
     );
-    assert!(out.status.success());
-    let stdout = stdout(&out);
-    assert!(stdout.contains("tmp"));
-    assert!(stdout.to_lowercase().contains("roomwrap"));
+    assert!(
+        !a.exists(),
+        "the temp dir outlived its run: {}",
+        a.display()
+    );
+}
+
+/// Not a check: prints what the container sees, to debug CI failures.
+#[test]
+fn diagnostics() {
+    let fx = Fixture::new("diag");
+    let _ = cmd_c(
+        fx.roomwrap(),
+        "whoami /groups & icacls . & icacls locked & icacls secret & icacls NUL & set",
+    );
 }
 
 #[test]

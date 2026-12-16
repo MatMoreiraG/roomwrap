@@ -58,7 +58,6 @@ pub struct Policy {
     pub(crate) profile: String,
     pub(crate) rules: Vec<Rule>,
     pub(crate) network: Network,
-    pub(crate) private_tmp: bool,
 }
 
 impl Default for Policy {
@@ -67,24 +66,22 @@ impl Default for Policy {
     }
 }
 
-/// Longest profile name, so the app container name stays within the 64
-/// characters Windows allows.
+/// Longest profile name, so the app container name (`rw.`, the profile, a
+/// dot and 8 hex digits) stays within the 64 characters Windows allows.
 pub const MAX_PROFILE_LEN: usize = 48;
 
 impl Policy {
-    /// A policy that gives access to nothing, with network access and a
-    /// private temp directory.
+    /// A policy that gives access to nothing, with network access.
     pub fn new() -> Self {
         Self {
             profile: DEFAULT_PROFILE.to_string(),
             rules: Vec::new(),
             network: Network::Allow,
-            private_tmp: true,
         }
     }
 
-    /// Name of the app container and the scope of its grants (letters,
-    /// digits, `-`, `_`, `.`).
+    /// Scope of the grants, and the start of the app container's name
+    /// (letters, digits, `-`, `_`, `.`).
     pub fn profile(mut self, name: impl Into<String>) -> Self {
         self.profile = name.into();
         self
@@ -120,13 +117,6 @@ impl Policy {
         self
     }
 
-    /// Give the command its own writable temp directory through `TEMP` and
-    /// `TMP` (on by default). The directory is removed after the run.
-    pub fn private_tmp(mut self, enabled: bool) -> Self {
-        self.private_tmp = enabled;
-        self
-    }
-
     /// The rules in the order given.
     pub fn rules(&self) -> &[Rule] {
         &self.rules
@@ -148,9 +138,11 @@ impl Policy {
         Ok(())
     }
 
-    /// Name of the app container the command runs in.
-    pub(crate) fn container_name(&self) -> String {
-        format!("roomwrap.{}", self.profile)
+    /// Name of a fresh app container for one run. Each run gets its own
+    /// container, so its temp folder, registry and named objects start empty
+    /// and are deleted after the run.
+    pub(crate) fn container_name(&self, run_id: &str) -> String {
+        format!("rw.{}.{run_id}", self.profile)
     }
 }
 
@@ -247,8 +239,6 @@ pub(crate) enum CapKind {
     ReadOnly,
     /// Denial of all access to one path.
     Hidden,
-    /// Read and write access to one run's private temp directory.
-    Temp,
 }
 
 impl CapKind {
@@ -265,7 +255,6 @@ impl CapKind {
             CapKind::ReadWrite => "rw",
             CapKind::ReadOnly => "ro",
             CapKind::Hidden => "hide",
-            CapKind::Temp => "tmp",
         }
     }
 }
@@ -337,7 +326,14 @@ mod tests {
             access,
             vec![Access::ReadWrite, Access::ReadOnly, Access::Hidden]
         );
-        assert_eq!(policy.container_name(), "roomwrap.default");
+        assert_eq!(policy.container_name("0a1b2c3d"), "rw.default.0a1b2c3d");
+        assert!(
+            Policy::new()
+                .profile("x".repeat(MAX_PROFILE_LEN))
+                .container_name("0a1b2c3d")
+                .len()
+                <= 64
+        );
     }
 
     #[test]
