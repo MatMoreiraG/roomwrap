@@ -24,11 +24,13 @@
 //! The network is cut off by leaving out the network capabilities. With the
 //! network on, the container takes one of a fixed set of names, which an
 //! administrator can exempt from Windows' loopback block once (see
-//! `loopback`).
+//! `loopback`). The command starts on a window station and desktop of the
+//! run's own (see `desktop`) unless the policy shares the user's.
 
 mod acl;
 mod appcontainer;
 mod carve;
+mod desktop;
 mod loopback;
 mod proc_thread_attr;
 mod spawn;
@@ -40,6 +42,7 @@ use std::path::PathBuf;
 
 use crate::Access;
 use crate::Command;
+use crate::Desktop;
 use crate::Error;
 use crate::ExitCode;
 use crate::Network;
@@ -185,6 +188,7 @@ fn prepare(profile: &str, rules: &[(PathBuf, Access)]) -> Result<Vec<Sid>, Error
 /// A fresh app container for one run, deleted when dropped.
 struct Container {
     name: String,
+    run_id: String,
     sid: Sid,
     /// The loopback name the container uses, held until it is deleted.
     _slot: Option<loopback::Slot>,
@@ -192,6 +196,13 @@ struct Container {
 
 impl Container {
     fn create(policy: &Policy) -> Result<Self, Error> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let seed = format!("{}-{nanos}", std::process::id());
+        let digest = sha2::Sha256::digest(seed.as_bytes());
+        let run_id: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
         // With the network on, use a name `allow_loopback` may have exempted.
         let slot = match policy.network {
             Network::Allow => loopback::take_slot(),
@@ -203,20 +214,12 @@ impl Container {
                 appcontainer::delete_container(&slot.name)?;
                 slot.name.clone()
             }
-            None => {
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or_default();
-                let seed = format!("{}-{nanos}", std::process::id());
-                let digest = sha2::Sha256::digest(seed.as_bytes());
-                let run_id: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
-                policy.container_name(&run_id)
-            }
+            None => policy.container_name(&run_id),
         };
         let sid = Sid::container(&name)?;
         Ok(Self {
             name,
+            run_id,
             sid,
             _slot: slot,
         })
@@ -298,10 +301,26 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
     caps.push(nul.as_ptr());
     caps.extend(network.iter().map(Sid::as_ptr));
 
+    let mut desktop = match policy.desktop {
+        Desktop::Private => Some(desktop::PrivateDesktop::create(
+            &container.run_id,
+            container.sid.as_ptr(),
+        )?),
+        Desktop::Shared => None,
+    };
+
     let env = command.environment(std::env::vars().collect());
     let code = unsafe {
-        spawn::run_in_container(container.sid.as_ptr(), &caps, &command.argv, &cwd, &env)
+        spawn::run_in_container(
+            container.sid.as_ptr(),
+            &caps,
+            &command.argv,
+            &cwd,
+            &env,
+            desktop.as_mut().map(desktop::PrivateDesktop::name),
+        )
     };
+    drop(desktop);
     drop(acls);
     drop(container);
     code

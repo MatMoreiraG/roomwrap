@@ -27,6 +27,20 @@ pub enum Network {
     Deny,
 }
 
+/// Which desktop the sandboxed command's windows go to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Desktop {
+    /// A window station and desktop of its own, made for the run: the
+    /// command can't see or message your windows, read or set your
+    /// clipboard, or show you a window. Like a bubblewrap sandbox without
+    /// the X11 or Wayland socket bound.
+    #[default]
+    Private,
+    /// Your own desktop: the command's windows show up, and it can see
+    /// yours and use your clipboard (`--share-desktop`).
+    Shared,
+}
+
 /// What a sandboxed command may do with one path and everything under it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -58,6 +72,7 @@ pub struct Policy {
     pub(crate) profile: String,
     pub(crate) rules: Vec<Rule>,
     pub(crate) network: Network,
+    pub(crate) desktop: Desktop,
 }
 
 impl Default for Policy {
@@ -77,6 +92,7 @@ impl Policy {
             profile: DEFAULT_PROFILE.to_string(),
             rules: Vec::new(),
             network: Network::Allow,
+            desktop: Desktop::Private,
         }
     }
 
@@ -114,6 +130,12 @@ impl Policy {
     /// Set the network rule.
     pub fn network(mut self, network: Network) -> Self {
         self.network = network;
+        self
+    }
+
+    /// Set which desktop the command's windows go to.
+    pub fn desktop(mut self, desktop: Desktop) -> Self {
+        self.desktop = desktop;
         self
     }
 

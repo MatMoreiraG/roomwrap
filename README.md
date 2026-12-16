@@ -36,6 +36,7 @@ roomwrap --bind C:\work\repo C:\work\repo ^
 | Temp | Its own `TEMP`/`TMP`, empty at start, deleted after the run | Your `TEMP` |
 | Processes | Start children, which stay in the sandbox | Outlive the run: the whole tree is killed when the command exits |
 | Environment | What you pass, changed by `--setenv`, `--unsetenv`, `--clearenv` | |
+| Windows and clipboard | Its own window station and desktop, made for the run | See your windows, send them messages or keystrokes, read or set your clipboard, show you a window (unless `--share-desktop`) |
 
 ## bubblewrap options
 
@@ -83,6 +84,7 @@ roomwrap's own options:
 | Option | |
 |---|---|
 | `--hide PATH` | Same as `--tmpfs PATH` |
+| `--share-desktop` | Start the command on your desktop: its windows show up, and it can see your windows and use your clipboard. Without it, the command gets a window station and desktop of its own, like a bubblewrap sandbox without the X11 or Wayland socket |
 | `--profile NAME` | Scope of the grants (default `default`); give each app its own |
 | `--revoke` | With the same path options and no command: remove the ACL entries runs left on those paths, then exit |
 | `--allow-loopback` | Alone, as an administrator, once: let commands with the network on reach `localhost` (see below) |
@@ -150,6 +152,10 @@ On other platforms the crate compiles but `run` returns `Error::Unsupported`.
   a named mutex for the run; `--allow-loopback` exempts those names from the
   loopback block. Its profile is still created fresh and deleted after the
   run, so `TEMP` stays private.
+- The command starts on a **window station and desktop made for the run**,
+  which only you, SYSTEM and the run's container can use. Windows keeps
+  windows, hooks and the clipboard per window station, so the command can't
+  reach yours.
 - A **job object** kills the whole process tree when the command exits.
 
 Some low-level helpers come from OpenAI Codex's Windows sandbox; see
@@ -170,8 +176,9 @@ Some low-level helpers come from OpenAI Codex's Windows sandbox; see
 - **Processes are visible.** Windows has no PID namespace. The command can
   list other processes but cannot open or signal yours, because they don't
   grant the container any access.
-- **Shared console and desktop.** The command shares your console, and a GUI
-  program shares your desktop. A private desktop is on the roadmap.
+- **Shared console.** The command writes to roomwrap's console, like a
+  bubblewrap command without `--new-session`. Its windows, though, go to a
+  desktop no one sees, so a GUI program needs `--share-desktop` to be used.
 - **Granting rewrites ACLs.** The first `--bind` or `--ro-bind` of a large
   tree takes a while. Paths you cannot change permissions on (for example
   under `Program Files`) cannot be granted, and filesystem roots are refused.
