@@ -344,43 +344,30 @@ fn diagnostics() {
         let out = Command::new("icacls").args(args).output().unwrap();
         show(&format!("host: icacls {args:?}"), &out);
     };
-    fs::write(fx.path("work/lab.txt"), "lab").unwrap();
-    fs::create_dir_all(fx.path("work/labdir")).unwrap();
-    host(&[
-        fx.path("work/lab.txt").to_str().unwrap(),
-        "/setintegritylevel",
-        "M",
-    ]);
-    host(&[
-        fx.path("work/labdir").to_str().unwrap(),
-        "/setintegritylevel",
-        "(OI)(CI)M",
-    ]);
+    for name in ["notes2.txt", "notes3.txt"] {
+        fs::write(fx.path(&format!("work/{name}")), "old").unwrap();
+    }
     for script in [
-        "echo e1> e1.txt",
-        "del /q notes.txt",
-        "echo e3>> lab.txt",
-        "echo e4> labdir\\n.txt",
-        "type secret\\key.txt",
-        "echo e6> locked\\e6.txt",
+        "echo e1> e1.txt & del /q e1.txt",
+        "echo x> notes2.txt",
+        "ren notes3.txt n3.txt",
+        "dir secret",
+        "ren locked lk",
+        "del /q locked\\keep.txt",
     ] {
         let _ = cmd_c(fx.roomwrap(), script);
     }
-    for rel in [
-        "work/e1.txt",
-        "work/notes.txt",
-        "work/labdir/n.txt",
-        "work/locked/e6.txt",
-    ] {
+    for rel in ["work/e1.txt", "work/notes3.txt", "work/locked/keep.txt"] {
         eprintln!("exists {rel}: {}", fx.path(rel).exists());
     }
-    eprintln!("lab.txt: {:?}", fs::read_to_string(fx.path("work/lab.txt")));
-    host(&[fx.path("work/e1.txt").to_str().unwrap()]);
-    host(&[fx.path("work/lab.txt").to_str().unwrap()]);
-    let _ = cmd_c(
-        fx.roomwrap(),
-        "whoami /groups & icacls . & icacls locked & icacls secret",
+    eprintln!(
+        "notes2: {:?}",
+        fs::read_to_string(fx.path("work/notes2.txt"))
     );
+    let _ = cmd_c(fx.roomwrap(), "whoami /groups & icacls . & icacls secret");
+    for rel in ["work", "work/secret", "work/locked", "work/notes.txt"] {
+        host(&[fx.path(rel).to_str().unwrap()]);
+    }
 }
 
 #[test]

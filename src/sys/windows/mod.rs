@@ -15,15 +15,17 @@
 //! path. The container holds exactly the capabilities of this run's rules,
 //! so ACEs left by runs with other rules have no effect on it.
 //!
-//! Windows ignores deny ACEs for capabilities in the container check, so a
-//! read-only path inside a writable one and a hidden path get their deny ACE
-//! for the run's own container SID instead. Every run gets a fresh container,
-//! and those ACEs are removed when it ends.
+//! Windows ignores deny ACEs in the container check. So a hidden path, or a
+//! read-only path inside a writable one, is cut out of the ACEs it inherits
+//! for this run's capabilities while the run lasts (see `carve`). Every run
+//! also gets a fresh container, so TEMP and TMP, which Windows points at the
+//! container's own folder, are private to the run.
 //!
 //! The network is cut off by leaving out the network capabilities.
 
 mod acl;
 mod appcontainer;
+mod carve;
 mod proc_thread_attr;
 mod spawn;
 mod winutil;
@@ -99,80 +101,94 @@ fn setup_error(what: &str, path: &Path, e: anyhow::Error) -> Error {
     Error::Setup(format!("{what} on {}: {e:#}", path.display()))
 }
 
-/// Deny ACEs for one run's container SID, removed when dropped.
-struct RunDenies<'a> {
-    container: &'a Sid,
-    paths: Vec<PathBuf>,
+/// ACL changes that last one run, undone when dropped.
+#[derive(Default)]
+struct RunAcls {
+    carves: Vec<carve::Carve>,
+    labels: Vec<carve::Relabel>,
 }
 
-impl RunDenies<'_> {
-    fn add(&mut self, path: &Path, all: bool) -> Result<(), Error> {
-        let psid = self.container.as_ptr();
-        unsafe {
-            if all {
-                acl::add_deny_all_ace(path, psid)
-            } else {
-                acl::add_deny_write_ace(path, psid)
+impl Drop for RunAcls {
+    fn drop(&mut self) {
+        for c in self.carves.iter().rev() {
+            if let Err(e) = c.restore() {
+                eprintln!(
+                    "roomwrap: warning: could not restore the ACL of {}: {e:#}",
+                    c.path().display()
+                );
             }
         }
-        .map_err(|e| setup_error(if all { "hide" } else { "deny write" }, path, e))?;
-        self.paths.push(path.to_path_buf());
-        Ok(())
-    }
-}
-
-impl Drop for RunDenies<'_> {
-    fn drop(&mut self) {
-        for path in self.paths.iter().rev() {
-            if let Err(e) = unsafe { acl::remove_explicit_aces(path, self.container.as_ptr()) } {
+        for l in self.labels.iter().rev() {
+            if let Err(e) = l.restore() {
                 eprintln!(
-                    "roomwrap: warning: could not remove a deny entry from {}: {e:#}",
-                    path.display()
+                    "roomwrap: warning: could not restore the integrity label of {}: {e:#}",
+                    l.path().display()
                 );
             }
         }
     }
 }
 
-/// Put each rule's ACEs in place and return the capabilities the container
-/// must hold.
-fn prepare(
-    profile: &str,
-    rules: &[(PathBuf, Access)],
-    denies: &mut RunDenies<'_>,
-) -> Result<Vec<Sid>, Error> {
+/// Give writable paths the low integrity label, and cut hidden paths, and
+/// read-only paths under a writable rule, out of the ACEs they inherit for
+/// this run's capabilities.
+fn run_acls(rules: &[(PathBuf, Access)], caps: &[Sid]) -> Result<RunAcls, Error> {
+    let sids: Vec<*mut c_void> = caps.iter().map(Sid::as_ptr).collect();
+    let mut acls = RunAcls::default();
+    for (path, access) in rules {
+        if *access == Access::ReadWrite
+            && let Some(l) =
+                carve::lower_label(path).map_err(|e| setup_error("lower the label", path, e))?
+        {
+            acls.labels.push(l);
+        }
+    }
+    for (path, access) in rules {
+        let needed = match access {
+            Access::Hidden => rules
+                .iter()
+                .any(|(root, _)| path_key(root) != path_key(path) && contains(root, path)),
+            Access::ReadOnly => writable_above(rules, path),
+            Access::ReadWrite => false,
+        };
+        if !needed {
+            continue;
+        }
+        if let Some(c) =
+            unsafe { carve::carve(path, &sids) }.map_err(|e| setup_error("cut off", path, e))?
+        {
+            acls.carves.push(c);
+        }
+    }
+    Ok(acls)
+}
+
+/// Put each rule's allow ACE in place and return the capabilities the
+/// container must hold. Hidden paths get no ACE and no capability.
+fn prepare(profile: &str, rules: &[(PathBuf, Access)]) -> Result<Vec<Sid>, Error> {
     let mut caps = Vec::new();
     for (path, access) in rules {
+        if *access == Access::Hidden {
+            continue;
+        }
         let sid = capability(profile, CapKind::of(*access), path)?;
         let is_dir = path.is_dir();
         let psid = sid.as_ptr();
         unsafe {
-            match access {
-                Access::ReadWrite => {
-                    if is_dir {
-                        acl::ensure_allow_write_aces(path, &[psid])
-                    } else {
-                        acl::ensure_allow_write_ace_on_file(path, psid)
-                    }
-                    .map_err(|e| setup_error("grant read-write", path, e))?;
+            if *access == Access::ReadWrite {
+                if is_dir {
+                    acl::ensure_allow_write_aces(path, &[psid])
+                } else {
+                    acl::ensure_allow_write_ace_on_file(path, psid)
                 }
-                Access::ReadOnly => {
-                    if is_dir {
-                        acl::ensure_allow_read_aces(path, &[psid])
-                    } else {
-                        acl::ensure_allow_read_ace_on_file(path, psid)
-                    }
-                    .map_err(|e| setup_error("grant read", path, e))?;
-                    if writable_above(rules, path) {
-                        acl::add_deny_write_ace(path, psid)
-                            .map_err(|e| setup_error("deny write", path, e))?;
-                        denies.add(path, false)?;
-                    }
+                .map_err(|e| setup_error("grant read-write", path, e))?;
+            } else {
+                if is_dir {
+                    acl::ensure_allow_read_aces(path, &[psid])
+                } else {
+                    acl::ensure_allow_read_ace_on_file(path, psid)
                 }
-                Access::Hidden => {
-                    acl::add_deny_all_ace(path, psid).map_err(|e| setup_error("hide", path, e))?;
-                    denies.add(path, true)?;
-                }
+                .map_err(|e| setup_error("grant read", path, e))?;
             }
         }
         caps.push(sid);
@@ -249,11 +265,8 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
     let rules = resolve_rules(policy)?;
     let cwd = working_dir(command, &rules)?;
     let container = Container::create(policy)?;
-    let mut denies = RunDenies {
-        container: &container.sid,
-        paths: Vec::new(),
-    };
-    let rule_caps = prepare(&policy.profile, &rules, &mut denies)?;
+    let rule_caps = prepare(&policy.profile, &rules)?;
+    let acls = run_acls(&rules, &rule_caps)?;
 
     let nul = Sid::capability(NUL_CAPABILITY)?;
     unsafe { acl::allow_null_device(nul.as_ptr()) }.map_err(|e| Error::Setup(format!("{e:#}")))?;
@@ -272,7 +285,7 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
     let code = unsafe {
         spawn::run_in_container(container.sid.as_ptr(), &caps, &command.argv, &cwd, &env)
     };
-    drop(denies);
+    drop(acls);
     drop(container);
     code
 }
