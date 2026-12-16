@@ -1,57 +1,104 @@
 # roomwrap
 
-Run a command confined on Windows, in the spirit of
-[bubblewrap](https://github.com/containers/bubblewrap) on Linux.
+bubblewrap for Windows. roomwrap runs a command in a fresh Windows app
+container that, like a new [bubblewrap](https://github.com/containers/bubblewrap)
+sandbox, starts with access to none of your files and gets only what you
+give it.
 
 ```
-roomwrap --rw C:\work\repo --ro C:\work\repo\.git -- cargo test
+roomwrap --bind C:\work\repo C:\work\repo ^
+         --ro-bind C:\work\repo\.git C:\work\repo\.git ^
+         --tmpfs C:\work\repo\.env ^
+         --unshare-net ^
+         --chdir C:\work\repo ^
+         -- cmd /c cargo test --offline
 ```
 
-The command can still read what you can read, but it can only write inside
-the `--rw` paths (minus the `--ro` carve-outs), and every process it starts is
-killed when it exits. No administrator rights and no setup are needed.
+- It takes **bubblewrap's options**, with Windows paths, so a `bwrap` command
+  line moves over with few changes. The table below says what each option
+  does here.
+- **No administrator rights** and no setup.
+- Any app can call `roomwrap.exe`; Rust apps can also use the `roomwrap`
+  crate. It was started for [roomia](https://github.com/matmoreirag/roomia),
+  which uses bubblewrap on Linux.
 
-roomwrap is a standalone tool: any app can call `roomwrap.exe`, and Rust apps
-can use the `roomwrap` crate directly. It was started for
-[roomia](https://github.com/matmoreirag/roomia), which uses bubblewrap on Linux.
+> Status: early, not audited. Every rule below is checked end to end on
+> Windows in CI (`tests/windows_sandbox.rs`).
 
-> Status: early. The first backend confines writes. Hiding paths and cutting
-> the network are on the roadmap and fail loudly today instead of being
-> silently ignored.
+## What the command can do
 
-## Usage
+| | Allowed | Refused |
+|---|---|---|
+| Your files | Read and write `--bind` paths, read `--ro-bind` paths | Read, write or delete anything else, and anything under `--tmpfs` |
+| Windows itself | Read and run system files (`C:\Windows`, `Program Files`), the way Windows lets every app container | Write there |
+| Network | Internet and local network (default) | Everything with `--unshare-net`; loopback (`localhost`) always, see below |
+| Temp | Its own `TEMP`/`TMP`, empty at start, deleted after the run | Your `TEMP` |
+| Processes | Start children, which stay in the sandbox | Outlive the run: the whole tree is killed when the command exits |
+| Environment | What you pass, changed by `--setenv`, `--unsetenv`, `--clearenv` | |
 
-```
-roomwrap [OPTIONS] [--] COMMAND [ARGS...]
+## bubblewrap options
 
-  --rw PATH            allow writes under PATH (repeatable)
-  --ro PATH            keep PATH read-only even inside a --rw path (repeatable)
-  --chdir DIR          run COMMAND in DIR (default: the current directory)
-  --setenv VAR VALUE   set an environment variable
-  --unsetenv VAR       remove an environment variable
-  --clearenv           start from an empty environment
-  --profile NAME       keep this caller's grants apart from others (default: default)
-  --no-private-tmp     keep TEMP/TMP as they are instead of a private temp dir
-  --die-with-parent    accepted for bwrap compatibility; always on
-  --share-net          leave network access on (default)
-  --unshare-net        cut network access (not supported yet: fails)
-  --hide PATH          make PATH unreadable (not supported yet: fails)
-  --revoke             remove the ACL entries runs with these --rw/--ro paths
-                       left behind, then exit (no COMMAND)
-```
+Windows has no mount namespace, so roomwrap cannot show a path somewhere else
+or build a new tree: **SRC and DEST must be the same path**, and the command
+sees each path where it really is. Rules on deeper paths win over the paths
+above them, and for the same path the last rule wins.
+
+| bwrap option | roomwrap |
+|---|---|
+| `--bind SRC DEST`, `--dev-bind SRC DEST` | Read and write SRC (SRC = DEST) |
+| `--bind-try`, `--dev-bind-try` | Same, skipped when SRC does not exist |
+| `--ro-bind SRC DEST` | Read SRC (SRC = DEST); also read-only inside a `--bind` |
+| `--ro-bind-try SRC DEST` | Same, skipped when SRC does not exist |
+| `--remount-ro DEST` | Read-only, like `--ro-bind DEST DEST` |
+| `--tmpfs DEST` | DEST becomes **inaccessible**, even inside a `--bind`. It is not replaced by an empty writable directory; use `TEMP` for scratch space |
+| `--unshare-net` | No network |
+| `--share-net` | Network (the default); undoes `--unshare-net`/`--unshare-all` |
+| `--unshare-all` | No network; the other namespaces are covered or ignored as below |
+| `--unshare-user`, `--unshare-user-try` | Accepted: the container already runs as its own identity |
+| `--unshare-ipc` | Accepted: the container already has its own named objects |
+| `--unshare-pid` | Accepted with a warning: other processes stay visible |
+| `--unshare-uts`, `--unshare-cgroup`, `--unshare-cgroup-try` | Accepted with a warning: no Windows equivalent |
+| `--die-with-parent` | Always on (job object) |
+| `--chdir DIR` | Start in DIR |
+| `--setenv VAR VALUE`, `--unsetenv VAR`, `--clearenv` | Same as bwrap, applied in order |
+| `--cap-drop CAP` | Accepted: the container holds no privileges |
+| `--disable-userns`, `--assert-userns-disabled`, `--level-prefix` | Accepted, no effect |
+| `--proc DEST`, `--dev DEST`, `--mqueue DEST` | Accepted with a warning, nothing mounted |
+| `--new-session` | Accepted with a warning: the command shares roomwrap's console |
+| `--as-pid-1`, `--hostname NAME`, `--argv0 VALUE` | Accepted with a warning, no effect |
+| `--exec-label`, `--file-label`, `--perms`, `--size` | Accepted with a warning, no effect |
+| `--cap-add CAP` | **Refused**: no privileges to add |
+| `--uid`, `--gid` | **Refused**: no user namespace |
+| `--seccomp FD`, `--add-seccomp-fd FD` | **Refused**: Windows has no seccomp filter |
+| `--dir`, `--symlink`, `--chmod` | **Refused**: without a private mount namespace they would change your real files |
+| `--file`, `--bind-data`, `--ro-bind-data`, `--bind-fd`, `--ro-bind-fd`, `--args`, `--info-fd`, `--json-status-fd`, `--sync-fd`, `--block-fd`, `--userns-block-fd`, `--userns`, `--userns2`, `--pidns` | **Refused**: roomwrap does not take file descriptors |
+| `--overlay-src`, `--overlay`, `--tmp-overlay`, `--ro-overlay` | **Refused**: Windows has no overlay mounts |
+
+"Refused" means roomwrap exits with code 125 without running the command,
+because ignoring the option could let the command touch more than you meant.
+
+roomwrap's own options:
+
+| Option | |
+|---|---|
+| `--hide PATH` | Same as `--tmpfs PATH` |
+| `--profile NAME` | Scope of the grants (default `default`); give each app its own |
+| `--revoke` | With the same path options and no command: remove the ACL entries runs left on those paths, then exit |
 
 roomwrap exits with the command's exit code, or **125** when roomwrap itself
-fails (bad path, unsupported rule, setup error).
+fails (missing path, refused option, setup error).
 
 ### From Rust
 
 ```rust
-use roomwrap::{Command, Policy};
+use roomwrap::{Command, Network, Policy};
 
 let policy = Policy::new()
     .profile("my-app")
-    .writable(r"C:\work\repo")
-    .read_only(r"C:\work\repo\.git");
+    .bind(r"C:\work\repo")
+    .ro_bind(r"C:\work\repo\.git")
+    .hide(r"C:\work\repo\.env")
+    .network(Network::Deny);
 let code = roomwrap::run(&policy, &Command::new("cargo").arg("test"))?;
 ```
 
@@ -59,57 +106,45 @@ On other platforms the crate compiles but `run` returns `Error::Unsupported`.
 
 ## How it works
 
-- Each `--rw` path gets its own **capability SID** with a write-allow ACE, and
-  each `--ro` carve-out its own SID with a deny-write ACE.
-- The command runs with a **write-restricted token** whose restricting SIDs
-  are exactly this run's SIDs (plus the logon SID and Everyone). Windows only
-  allows a write when the normal check *and* the restricted check pass, so the
-  command can only write where this run's rules say. Privileges are dropped.
-- The SIDs are derived from the profile, the kind of rule and the path. The
-  ACEs stay on disk so the next run starts fast, and a leftover ACE from
-  another run or profile never matches the current token. `--revoke` removes
-  them.
+- Each run creates a fresh **app container** (a Windows "lowbox" token, the
+  sandbox behind Store apps and browser renderers) and deletes it afterwards.
+  Windows checks every access twice, once as you and once as the container,
+  and the container check only counts entries for the container's own SIDs.
+  Your files grant the container nothing, so it starts with access to none
+  of them.
+- Each rule gets its own **capability**, derived from the profile, the kind
+  of rule and the path, plus an inheritable allow entry for it on the path.
+  The container holds only this run's capabilities, so entries left by runs
+  with other rules have no effect on it. They stay on disk so the next run
+  starts fast; `--revoke` removes them.
+- Windows ignores deny entries for capabilities, so `--tmpfs` paths and
+  `--ro-bind` paths inside a `--bind` also get a deny entry for the run's
+  own container, removed when the run ends.
+- No network capability means no network.
 - A **job object** kills the whole process tree when the command exits.
-- A **private temp directory** (writable) is created per run and removed
-  afterwards; `TEMP` and `TMP` point to it.
 
-This is the approach of the unelevated sandbox in OpenAI Codex, which
-roomwrap's low-level code is derived from. See [UPSTREAM.md](UPSTREAM.md).
+Some low-level helpers come from OpenAI Codex's Windows sandbox; see
+[UPSTREAM.md](UPSTREAM.md).
 
-## Compared with bubblewrap
+## Limits
 
-Windows has no mount or PID namespaces, so roomwrap cannot do everything bwrap
-does:
-
-| bwrap | roomwrap today |
-|---|---|
-| Builds a new filesystem view (`--bind`, `--ro-bind`, `--tmpfs`) | Leaves paths where they are; only decides where writes are allowed |
-| Unbound paths are invisible | Reads are **not** restricted |
-| `--unshare-net` | Not supported yet (fails with exit code 125) |
-| `--unshare-pid`, private `/proc` | The command sees every process the user can see |
-| Private `/tmp` | Private `TEMP`/`TMP` directory (other temp paths still visible) |
-| `--die-with-parent` | Always on (job object) |
-
-Other limits:
-
-- Anything **Everyone** can write to stays writable (rare on a normal system).
-- Granting `--rw` rewrites the ACL of that tree the first time, which can take
-  a while on very large trees. Paths you don't own (for example under
-  `Program Files`) cannot be granted.
-- Filesystem roots (`C:\`) are refused as `--rw`.
-- The command shares your console and desktop; a GUI program could still
-  interact with other windows.
-- Batch files need `cmd /c script.bat`.
-
-## Roadmap
-
-1. **Hide paths (`--hide`) and cut the network (`--unshare-net`).** A
-   write-restricted token cannot deny reads. Options: an AppContainer backend
-   (no admin; the command only reads what it is granted, network off unless
-   allowed) or Codex's elevated backend (a dedicated local sandbox user, needs
-   a one-time admin setup).
-2. Private desktop, like Codex, so GUI programs cannot reach your windows.
-3. Publish `roomwrap.exe` releases.
+- **Loopback is blocked.** Windows does not let an app container reach
+  `localhost` unless an administrator exempts it
+  (`CheckNetIsolation LoopbackExempt`), and a fresh container per run cannot
+  be exempted ahead of time.
+- **Processes are visible.** Windows has no PID namespace. The command can
+  list other processes but cannot open or signal yours, because they don't
+  grant the container any access.
+- **Shared console and desktop.** The command shares your console, and a GUI
+  program shares your desktop. A private desktop is on the roadmap.
+- **Granting rewrites ACLs.** The first `--bind` or `--ro-bind` of a large
+  tree takes a while. Paths you cannot change permissions on (for example
+  under `Program Files`) cannot be granted, and filesystem roots are refused.
+- **Programs outside Windows' own folders need a bind.** Tools installed under
+  your profile (for example `%USERPROFILE%\.cargo\bin`) only run when bound
+  with `--ro-bind`.
+- If roomwrap is killed during a run, the run's deny entries and container
+  stay behind. They match no future run.
 
 ## Building
 
@@ -123,7 +158,7 @@ cargo clippy --target x86_64-pc-windows-msvc # type-check the Windows backend
 
 On Windows, `cargo test` also runs the end-to-end tests in
 `tests/windows_sandbox.rs`, which start real commands under `roomwrap.exe`
-and check that forbidden writes are refused.
+and check on the real files that what the rules forbid did not happen.
 
 ## License
 

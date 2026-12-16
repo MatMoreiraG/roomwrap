@@ -77,6 +77,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA;
 use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_EA;
 use windows_sys::Win32::Storage::FileSystem::OPEN_EXISTING;
 use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
 use windows_sys::Win32::Storage::FileSystem::WRITE_OWNER;
 use windows_sys::Win32::System::SystemServices::MAXIMUM_ALLOWED;
@@ -517,12 +518,13 @@ pub unsafe fn add_deny_all_ace(path: &Path, psid: *mut c_void) -> Result<bool> {
     add_deny_ace(path, psid, DenyAceKind::All)
 }
 
-const DENY_WRITE_MASK: u32 = FILE_GENERIC_WRITE
+// FILE_GENERIC_WRITE also holds READ_CONTROL and SYNCHRONIZE, which a
+// read-only path must keep.
+const DENY_WRITE_MASK: u32 = (FILE_GENERIC_WRITE & !(READ_CONTROL | SYNCHRONIZE))
     | FILE_WRITE_DATA
     | FILE_APPEND_DATA
     | FILE_WRITE_EA
     | FILE_WRITE_ATTRIBUTES
-    | GENERIC_WRITE_MASK
     | DELETE
     | FILE_DELETE_CHILD
     | WRITE_DAC

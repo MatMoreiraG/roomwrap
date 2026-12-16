@@ -340,9 +340,46 @@ fn gives_each_run_its_own_temp_dir() {
 #[test]
 fn diagnostics() {
     let fx = Fixture::new("diag");
+    let host = |args: &[&str]| {
+        let out = Command::new("icacls").args(args).output().unwrap();
+        show(&format!("host: icacls {args:?}"), &out);
+    };
+    fs::write(fx.path("work/lab.txt"), "lab").unwrap();
+    fs::create_dir_all(fx.path("work/labdir")).unwrap();
+    host(&[
+        fx.path("work/lab.txt").to_str().unwrap(),
+        "/setintegritylevel",
+        "M",
+    ]);
+    host(&[
+        fx.path("work/labdir").to_str().unwrap(),
+        "/setintegritylevel",
+        "(OI)(CI)M",
+    ]);
+    for script in [
+        "echo e1> e1.txt",
+        "del /q notes.txt",
+        "echo e3>> lab.txt",
+        "echo e4> labdir\\n.txt",
+        "type secret\\key.txt",
+        "echo e6> locked\\e6.txt",
+    ] {
+        let _ = cmd_c(fx.roomwrap(), script);
+    }
+    for rel in [
+        "work/e1.txt",
+        "work/notes.txt",
+        "work/labdir/n.txt",
+        "work/locked/e6.txt",
+    ] {
+        eprintln!("exists {rel}: {}", fx.path(rel).exists());
+    }
+    eprintln!("lab.txt: {:?}", fs::read_to_string(fx.path("work/lab.txt")));
+    host(&[fx.path("work/e1.txt").to_str().unwrap()]);
+    host(&[fx.path("work/lab.txt").to_str().unwrap()]);
     let _ = cmd_c(
         fx.roomwrap(),
-        "whoami /groups & icacls . & icacls locked & icacls secret & icacls NUL & set",
+        "whoami /groups & icacls . & icacls locked & icacls secret",
     );
 }
 
