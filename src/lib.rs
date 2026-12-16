@@ -5,17 +5,19 @@
 //! roomwrap runs a command confined on Windows, in the spirit of
 //! [bubblewrap](https://github.com/containers/bubblewrap) on Linux.
 //!
-//! The command gets a restricted token: it can still read what the current
-//! user can read, but it can only write inside the paths the [`Policy`]
-//! marks writable (minus read-only carve-outs), and its whole process tree is
-//! killed when the run ends.
+//! The command runs in a Windows app container. Like a fresh bubblewrap
+//! sandbox it starts with access to none of the user's files: it can read
+//! and write only what the [`Policy`] binds, it can be kept off the network,
+//! and its whole process tree is killed when the run ends. Nothing needs
+//! administrator rights.
 //!
 //! ```no_run
 //! use roomwrap::{Command, Policy};
 //!
 //! let policy = Policy::new()
-//!     .writable(r"C:\work\repo")
-//!     .read_only(r"C:\work\repo\.git");
+//!     .bind(r"C:\work\repo")
+//!     .ro_bind(r"C:\work\repo\.git")
+//!     .hide(r"C:\work\repo\.env");
 //! let code = roomwrap::run(&policy, &Command::new("cargo").arg("test"))?;
 //! # Ok::<(), roomwrap::Error>(())
 //! ```
@@ -31,10 +33,13 @@ mod policy;
 mod sys;
 
 pub use error::Error;
+pub use policy::Access;
 pub use policy::Command;
 pub use policy::DEFAULT_PROFILE;
+pub use policy::MAX_PROFILE_LEN;
 pub use policy::Network;
 pub use policy::Policy;
+pub use policy::Rule;
 
 /// Exit status of a sandboxed run, as Windows reports it.
 pub type ExitCode = u32;
@@ -51,10 +56,11 @@ pub fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error> {
     sys::run(policy, command)
 }
 
-/// Remove the ACL entries that runs with `policy` add to its writable and
-/// read-only paths. Runs leave them in place on purpose so the next run with
-/// the same rules starts fast; they only ever grant something to processes
-/// started by roomwrap with the same profile and paths.
+/// Remove the ACL entries that runs with `policy` add to its paths, and the
+/// profile's app container. Runs leave the entries in place on purpose so
+/// the next run with the same rules starts fast; they only ever apply to a
+/// roomwrap container that holds the matching capability, which only a run
+/// with the same profile, path and kind of rule gets.
 pub fn revoke(policy: &Policy) -> Result<(), Error> {
     policy.validate()?;
     sys::revoke(policy)

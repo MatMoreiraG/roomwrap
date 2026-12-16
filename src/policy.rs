@@ -17,25 +17,46 @@ pub const DEFAULT_PROFILE: &str = "default";
 /// Whether the sandboxed command may use the network.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Network {
-    /// Network access is left as it is (the default).
+    /// The command may reach the internet and the local network, as with
+    /// bubblewrap's default (`--share-net`). Loopback (`localhost`) stays
+    /// blocked: Windows only opens it to an AppContainer with an
+    /// administrator's exemption.
     #[default]
     Allow,
-    /// Network access must be cut off. Not supported by the current backend;
-    /// asking for it makes [`crate::run`] fail instead of silently allowing it.
+    /// No network access at all (`--unshare-net`).
     Deny,
+}
+
+/// What a sandboxed command may do with one path and everything under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// Read, write, create and delete (`--bind`).
+    ReadWrite,
+    /// Read only (`--ro-bind`).
+    ReadOnly,
+    /// No access at all, not even to read (`--tmpfs`, `--hide`).
+    Hidden,
+}
+
+/// One path rule. Rules on a deeper path win over rules on the paths above
+/// it, and for the same path the last rule wins, as with bubblewrap's mounts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rule {
+    pub path: PathBuf,
+    pub access: Access,
 }
 
 /// The confinement rules for one run.
 ///
-/// Reads are not restricted by the current backend. Writes are refused
-/// everywhere except the [`writable`](Policy::writable) paths, minus the
-/// [`read_only`](Policy::read_only) carve-outs inside them.
+/// Like a fresh bubblewrap sandbox, the command starts with access to
+/// nothing of the user's: it can read and write only the paths a rule gives
+/// it. Windows itself stays readable (Windows grants every app container
+/// read access to its system folders), so programs such as `cmd.exe` or
+/// `powershell.exe` still start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
     pub(crate) profile: String,
-    pub(crate) writable: Vec<PathBuf>,
-    pub(crate) read_only: Vec<PathBuf>,
-    pub(crate) hidden: Vec<PathBuf>,
+    pub(crate) rules: Vec<Rule>,
     pub(crate) network: Network,
     pub(crate) private_tmp: bool,
 }
@@ -46,42 +67,51 @@ impl Default for Policy {
     }
 }
 
+/// Longest profile name, so the app container name stays within the 64
+/// characters Windows allows.
+pub const MAX_PROFILE_LEN: usize = 48;
+
 impl Policy {
-    /// A policy that allows no writes at all, with a private temp directory.
+    /// A policy that gives access to nothing, with network access and a
+    /// private temp directory.
     pub fn new() -> Self {
         Self {
             profile: DEFAULT_PROFILE.to_string(),
-            writable: Vec::new(),
-            read_only: Vec::new(),
-            hidden: Vec::new(),
+            rules: Vec::new(),
             network: Network::Allow,
             private_tmp: true,
         }
     }
 
-    /// Name that scopes the capability SIDs (letters, digits, `-`, `_`, `.`).
+    /// Name of the app container and the scope of its grants (letters,
+    /// digits, `-`, `_`, `.`).
     pub fn profile(mut self, name: impl Into<String>) -> Self {
         self.profile = name.into();
         self
     }
 
-    /// Allow writes under `path` (a directory or a single file).
-    pub fn writable(mut self, path: impl Into<PathBuf>) -> Self {
-        self.writable.push(path.into());
+    /// Add a rule for `path` (a directory or a single file).
+    pub fn rule(mut self, path: impl Into<PathBuf>, access: Access) -> Self {
+        self.rules.push(Rule {
+            path: path.into(),
+            access,
+        });
         self
     }
 
-    /// Keep `path` read-only even when it sits inside a writable path.
-    pub fn read_only(mut self, path: impl Into<PathBuf>) -> Self {
-        self.read_only.push(path.into());
-        self
+    /// Let the command read and write `path`, like `--bind PATH PATH`.
+    pub fn bind(self, path: impl Into<PathBuf>) -> Self {
+        self.rule(path, Access::ReadWrite)
     }
 
-    /// Hide `path` from the command. Not supported by the current backend;
-    /// asking for it makes [`crate::run`] fail instead of silently exposing it.
-    pub fn hidden(mut self, path: impl Into<PathBuf>) -> Self {
-        self.hidden.push(path.into());
-        self
+    /// Let the command read `path`, like `--ro-bind PATH PATH`.
+    pub fn ro_bind(self, path: impl Into<PathBuf>) -> Self {
+        self.rule(path, Access::ReadOnly)
+    }
+
+    /// Keep the command out of `path`, even inside a bound path.
+    pub fn hide(self, path: impl Into<PathBuf>) -> Self {
+        self.rule(path, Access::Hidden)
     }
 
     /// Set the network rule.
@@ -97,20 +127,30 @@ impl Policy {
         self
     }
 
+    /// The rules in the order given.
+    pub fn rules(&self) -> &[Rule] {
+        &self.rules
+    }
+
     pub(crate) fn validate(&self) -> Result<(), crate::Error> {
         if self.profile.is_empty()
-            || self.profile.len() > 64
+            || self.profile.len() > MAX_PROFILE_LEN
             || !self
                 .profile
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         {
             return Err(crate::Error::InvalidPolicy(format!(
-                "invalid profile name {:?}: use 1 to 64 letters, digits, '-', '_' or '.'",
+                "invalid profile name {:?}: use 1 to {MAX_PROFILE_LEN} letters, digits, '-', '_' or '.'",
                 self.profile
             )));
         }
         Ok(())
+    }
+
+    /// Name of the app container the command runs in.
+    pub(crate) fn container_name(&self) -> String {
+        format!("roomwrap.{}", self.profile)
     }
 }
 
@@ -197,26 +237,35 @@ impl Command {
     }
 }
 
-/// Kind of grant a capability SID stands for.
+/// Kind of grant a capability stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SidKind {
-    /// Always present, so the token has at least one capability SID.
-    Base,
-    /// Write access to one writable path.
-    Write,
-    /// Write denial on one read-only carve-out.
+pub(crate) enum CapKind {
+    /// Read and write access to one path.
+    ReadWrite,
+    /// Read access to one path, and a write denial when it sits inside a
+    /// writable path.
     ReadOnly,
-    /// Write access to one run's private temp directory.
+    /// Denial of all access to one path.
+    Hidden,
+    /// Read and write access to one run's private temp directory.
     Temp,
 }
 
-impl SidKind {
+impl CapKind {
+    pub(crate) fn of(access: Access) -> Self {
+        match access {
+            Access::ReadWrite => CapKind::ReadWrite,
+            Access::ReadOnly => CapKind::ReadOnly,
+            Access::Hidden => CapKind::Hidden,
+        }
+    }
+
     fn tag(self) -> &'static str {
         match self {
-            SidKind::Base => "base",
-            SidKind::Write => "rw",
-            SidKind::ReadOnly => "ro",
-            SidKind::Temp => "tmp",
+            CapKind::ReadWrite => "rw",
+            CapKind::ReadOnly => "ro",
+            CapKind::Hidden => "hide",
+            CapKind::Temp => "tmp",
         }
     }
 }
@@ -234,15 +283,14 @@ pub(crate) fn path_key(path: &Path) -> String {
     key.to_lowercase()
 }
 
-/// Capability SID for one grant, derived from the profile, the kind of grant
-/// and the path key. The same inputs always give the same SID, so grants left
-/// on disk by an earlier run are reused instead of rewritten, and a grant from
-/// another profile or path never matches this run's token.
-///
-/// The SID has the same shape Codex uses for its random capability SIDs
-/// (`S-1-5-21-a-b-c-d`). It names no real account: it only ever appears as a
-/// restricting SID in roomwrap's tokens and in the ACEs roomwrap writes.
-pub(crate) fn capability_sid(profile: &str, kind: SidKind, key: &str) -> String {
+/// Capability name for one grant, derived from the profile, the kind of
+/// grant and the path key. Windows turns the name into a capability SID
+/// (`S-1-15-3-1024-...`). The same inputs always give the same capability,
+/// so grants left on disk by an earlier run are reused instead of rewritten,
+/// and a grant from another profile, kind or path never matches this run's
+/// container: an ACE for a capability the container does not hold has no
+/// effect on it.
+pub(crate) fn capability_name(profile: &str, kind: CapKind, key: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"roomwrap/v1\0");
     hasher.update(profile.as_bytes());
@@ -251,8 +299,8 @@ pub(crate) fn capability_sid(profile: &str, kind: SidKind, key: &str) -> String 
     hasher.update(b"\0");
     hasher.update(key.as_bytes());
     let digest = hasher.finalize();
-    let part = |i: usize| u32::from_le_bytes(digest[i * 4..i * 4 + 4].try_into().unwrap());
-    format!("S-1-5-21-{}-{}-{}-{}", part(0), part(1), part(2), part(3))
+    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!("roomwrap.{profile}.{}.{hex}", kind.tag())
 }
 
 #[cfg(test)]
@@ -268,16 +316,28 @@ mod tests {
     }
 
     #[test]
-    fn capability_sid_is_stable_and_scoped() {
-        let a = capability_sid("default", SidKind::Write, "c:/repo");
-        assert_eq!(a, capability_sid("default", SidKind::Write, "c:/repo"));
-        assert_ne!(a, capability_sid("other", SidKind::Write, "c:/repo"));
-        assert_ne!(a, capability_sid("default", SidKind::ReadOnly, "c:/repo"));
-        assert_ne!(a, capability_sid("default", SidKind::Write, "c:/repo2"));
-        let parts: Vec<&str> = a.split('-').collect();
-        assert_eq!(&parts[..4], &["S", "1", "5", "21"]);
-        assert_eq!(parts.len(), 8);
-        assert!(parts[4..].iter().all(|p| p.parse::<u32>().is_ok()));
+    fn capability_name_is_stable_and_scoped() {
+        let a = capability_name("default", CapKind::ReadWrite, "c:/repo");
+        assert_eq!(a, capability_name("default", CapKind::ReadWrite, "c:/repo"));
+        assert_ne!(a, capability_name("other", CapKind::ReadWrite, "c:/repo"));
+        assert_ne!(a, capability_name("default", CapKind::ReadOnly, "c:/repo"));
+        assert_ne!(
+            a,
+            capability_name("default", CapKind::ReadWrite, "c:/repo2")
+        );
+        assert!(a.starts_with("roomwrap.default.rw."));
+        assert_eq!(a.len(), "roomwrap.default.rw.".len() + 32);
+    }
+
+    #[test]
+    fn rules_keep_their_order() {
+        let policy = Policy::new().bind("a").ro_bind("a/b").hide("a/b/c");
+        let access: Vec<Access> = policy.rules().iter().map(|r| r.access).collect();
+        assert_eq!(
+            access,
+            vec![Access::ReadWrite, Access::ReadOnly, Access::Hidden]
+        );
+        assert_eq!(policy.container_name(), "roomwrap.default");
     }
 
     #[test]
@@ -286,7 +346,12 @@ mod tests {
         assert!(Policy::new().profile("roomia.agent-1").validate().is_ok());
         assert!(Policy::new().profile("").validate().is_err());
         assert!(Policy::new().profile("a b").validate().is_err());
-        assert!(Policy::new().profile("x".repeat(65)).validate().is_err());
+        assert!(
+            Policy::new()
+                .profile("x".repeat(MAX_PROFILE_LEN + 1))
+                .validate()
+                .is_err()
+        );
     }
 
     #[test]

@@ -5,9 +5,10 @@
 // LICENSES/Apache-2.0.txt and NOTICE).
 //
 // Modified by the roomwrap authors: kept only the DACL helpers roomwrap uses
-// (write grants, deny-write carve-outs and revocation), removed the
-// deny-read, owner, null-device and standard-user checks, added a
-// grant-for-file variant, and adapted the imports to this crate.
+// (grants, deny ACEs and revocation), removed the owner, null-device and
+// standard-user checks, added read grants, grant-for-file variants and a
+// deny-all ACE for hidden paths, folded the deny-write and deny-read checks
+// into one helper, and adapted the imports to this crate.
 
 // Upstream builds this code with the same allowance (Rust 2024 edition).
 #![allow(unsafe_op_in_unsafe_fn)]
@@ -29,8 +30,10 @@ use windows_sys::Win32::Security::ACCESS_ALLOWED_ACE;
 use windows_sys::Win32::Security::ACCESS_DENIED_ACE;
 use windows_sys::Win32::Security::ACE_HEADER;
 use windows_sys::Win32::Security::ACL;
+use windows_sys::Win32::Security::ACL_REVISION;
 use windows_sys::Win32::Security::ACL_SIZE_INFORMATION;
 use windows_sys::Win32::Security::AclSizeInformation;
+use windows_sys::Win32::Security::AddAce;
 use windows_sys::Win32::Security::Authorization::ACCESS_MODE;
 use windows_sys::Win32::Security::Authorization::EXPLICIT_ACCESS_W;
 use windows_sys::Win32::Security::Authorization::GRANT_ACCESS;
@@ -48,6 +51,7 @@ use windows_sys::Win32::Security::EqualSid;
 use windows_sys::Win32::Security::GENERIC_MAPPING;
 use windows_sys::Win32::Security::GetAce;
 use windows_sys::Win32::Security::GetAclInformation;
+use windows_sys::Win32::Security::InitializeAcl;
 use windows_sys::Win32::Security::MapGenericMask;
 use windows_sys::Win32::Storage::FileSystem::DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
@@ -57,6 +61,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_EXECUTE;
 use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
+use windows_sys::Win32::Storage::FileSystem::FILE_READ_DATA;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
@@ -65,6 +70,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA;
 use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_EA;
 use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
 use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
+use windows_sys::Win32::Storage::FileSystem::WRITE_OWNER;
 use windows_sys::Win32::System::SystemServices::MAXIMUM_ALLOWED;
 const INHERIT_ONLY_ACE: u8 = 0x08;
 const INHERITED_ACE: u8 = 0x10;
@@ -218,7 +224,9 @@ unsafe fn dacl_mask_allows_with_scope(
     false
 }
 
-pub unsafe fn dacl_has_write_deny_for_sid(p_dacl: *mut ACL, psid: *mut c_void) -> bool {
+/// Whether the DACL holds an effective deny ACE for `psid` that covers any
+/// bit of `mask`.
+pub unsafe fn dacl_has_deny_for_sid(p_dacl: *mut ACL, psid: *mut c_void, mask: u32) -> bool {
     if p_dacl.is_null() {
         return false;
     }
@@ -232,14 +240,6 @@ pub unsafe fn dacl_has_write_deny_for_sid(p_dacl: *mut ACL, psid: *mut c_void) -
     if ok == 0 {
         return false;
     }
-    let deny_write_mask = FILE_GENERIC_WRITE
-        | FILE_WRITE_DATA
-        | FILE_APPEND_DATA
-        | FILE_WRITE_EA
-        | FILE_WRITE_ATTRIBUTES
-        | GENERIC_WRITE_MASK
-        | DELETE
-        | FILE_DELETE_CHILD;
     for i in 0..info.AceCount {
         let mut p_ace: *mut c_void = std::ptr::null_mut();
         if GetAce(p_dacl as *const ACL, i, &mut p_ace) == 0 {
@@ -256,7 +256,7 @@ pub unsafe fn dacl_has_write_deny_for_sid(p_dacl: *mut ACL, psid: *mut c_void) -
         let base = p_ace as usize;
         let sid_ptr =
             (base + std::mem::size_of::<ACE_HEADER>() + std::mem::size_of::<u32>()) as *mut c_void;
-        if EqualSid(sid_ptr, psid) != 0 && (ace.Mask & deny_write_mask) != 0 {
+        if EqualSid(sid_ptr, psid) != 0 && (ace.Mask & mask) != 0 {
             return true;
         }
     }
@@ -500,30 +500,44 @@ pub unsafe fn add_deny_write_ace(path: &Path, psid: *mut c_void) -> Result<bool>
     add_deny_ace(path, psid, DenyAceKind::Write)
 }
 
+/// Adds a deny ACE that keeps the given SID out of the path entirely: no
+/// reading, listing, writing or deleting.
+///
+/// # Safety
+/// Caller must ensure `psid` points to a valid SID and `path` refers to an existing file or directory.
+pub unsafe fn add_deny_all_ace(path: &Path, psid: *mut c_void) -> Result<bool> {
+    add_deny_ace(path, psid, DenyAceKind::All)
+}
+
+const DENY_WRITE_MASK: u32 = FILE_GENERIC_WRITE
+    | FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_WRITE_EA
+    | FILE_WRITE_ATTRIBUTES
+    | GENERIC_WRITE_MASK
+    | DELETE
+    | FILE_DELETE_CHILD
+    | WRITE_DAC
+    | WRITE_OWNER;
+
 #[derive(Clone, Copy)]
 enum DenyAceKind {
     Write,
+    All,
 }
 
 impl DenyAceKind {
     fn mask(self) -> u32 {
         match self {
-            Self::Write => {
-                FILE_GENERIC_WRITE
-                    | FILE_WRITE_DATA
-                    | FILE_APPEND_DATA
-                    | FILE_WRITE_EA
-                    | FILE_WRITE_ATTRIBUTES
-                    | GENERIC_WRITE_MASK
-                    | DELETE
-                    | FILE_DELETE_CHILD
-            }
+            Self::Write => DENY_WRITE_MASK,
+            Self::All => FILE_ALL_ACCESS | GENERIC_ALL_MASK | DENY_WRITE_MASK,
         }
     }
 
     unsafe fn already_present(self, p_dacl: *mut ACL, psid: *mut c_void) -> bool {
         match self {
-            Self::Write => dacl_has_write_deny_for_sid(p_dacl, psid),
+            Self::Write => dacl_has_deny_for_sid(p_dacl, psid, DENY_WRITE_MASK),
+            Self::All => dacl_has_deny_for_sid(p_dacl, psid, FILE_READ_DATA),
         }
     }
 }
@@ -636,11 +650,13 @@ unsafe fn add_deny_ace(path: &Path, psid: *mut c_void, kind: DenyAceKind) -> Res
     result
 }
 
-/// Removes explicit ACEs for one SID and propagates the updated inherited ACL.
+/// Removes every explicit ACE (allow or deny) for one SID and propagates the
+/// updated inherited ACL. `SetEntriesInAclW` with `REVOKE_ACCESS` only drops
+/// allow ACEs, so the DACL is rebuilt by hand.
 ///
 /// # Safety
 /// Caller must pass a valid SID pointer and have authority to edit the target DACL.
-pub unsafe fn revoke_ace(path: &Path, psid: *mut c_void) -> Result<()> {
+pub unsafe fn remove_explicit_aces(path: &Path, psid: *mut c_void) -> Result<()> {
     let mut p_sd: *mut c_void = std::ptr::null_mut();
     let mut p_dacl: *mut ACL = std::ptr::null_mut();
     let code = GetNamedSecurityInfoW(
@@ -659,35 +675,62 @@ pub unsafe fn revoke_ace(path: &Path, psid: *mut c_void) -> Result<()> {
         }
         return acl_api_result(path, "GetNamedSecurityInfoW", code);
     }
-    if p_dacl.is_null() {
-        // A null DACL has no ACE to revoke; replacing it with an empty ACL would deny access.
-        if !p_sd.is_null() {
-            LocalFree(p_sd as HLOCAL);
-        }
-        return Ok(());
-    }
-    let trustee = TRUSTEE_W {
-        pMultipleTrustee: std::ptr::null_mut(),
-        MultipleTrusteeOperation: 0,
-        TrusteeForm: TRUSTEE_IS_SID,
-        TrusteeType: TRUSTEE_IS_UNKNOWN,
-        ptstrName: psid as *mut u16,
-    };
-    let mut explicit: EXPLICIT_ACCESS_W = std::mem::zeroed();
-    explicit.grfAccessPermissions = 0;
-    explicit.grfAccessMode = 4; // REVOKE_ACCESS
-    explicit.grfInheritance = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
-    explicit.Trustee = trustee;
-    let mut p_new_dacl: *mut ACL = std::ptr::null_mut();
-    let result = acl_api_result(
-        path,
-        "SetEntriesInAclW",
-        SetEntriesInAclW(1, &explicit, p_dacl, &mut p_new_dacl),
-    )
-    .and_then(|()| {
-        // REVOKE_ACCESS only removes ACEs. An unchanged ACL must not propagate inheritance.
-        if (*p_new_dacl).AceCount == (*p_dacl).AceCount {
+    let result = (|| -> Result<()> {
+        if p_dacl.is_null() {
+            // A null DACL has no ACE to remove.
             return Ok(());
+        }
+        let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
+        if GetAclInformation(
+            p_dacl as *const ACL,
+            &mut info as *mut _ as *mut c_void,
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        ) == 0
+        {
+            return Err(anyhow!("GetAclInformation failed for {}", path.display()));
+        }
+        let mut kept: Vec<*mut c_void> = Vec::new();
+        let mut removed = 0;
+        for i in 0..info.AceCount {
+            let mut p_ace: *mut c_void = std::ptr::null_mut();
+            if GetAce(p_dacl as *const ACL, i, &mut p_ace) == 0 {
+                return Err(anyhow!("GetAce failed for {}", path.display()));
+            }
+            let hdr = &*(p_ace as *const ACE_HEADER);
+            let explicit = (hdr.AceFlags & INHERITED_ACE) == 0;
+            let simple =
+                hdr.AceType == ACCESS_ALLOWED_ACE_TYPE || hdr.AceType == ACCESS_DENIED_ACE_TYPE;
+            if explicit && simple {
+                let sid_ptr = (p_ace as usize
+                    + std::mem::size_of::<ACE_HEADER>()
+                    + std::mem::size_of::<u32>()) as *mut c_void;
+                if EqualSid(sid_ptr, psid) != 0 {
+                    removed += 1;
+                    continue;
+                }
+            }
+            kept.push(p_ace);
+        }
+        if removed == 0 {
+            return Ok(());
+        }
+        let size = std::mem::size_of::<ACL>()
+            + kept
+                .iter()
+                .map(|ace| (*(*ace as *const ACE_HEADER)).AceSize as usize)
+                .sum::<usize>();
+        // ACL buffers must be DWORD aligned.
+        let mut buffer = vec![0u32; size.div_ceil(4)];
+        let new_acl = buffer.as_mut_ptr() as *mut ACL;
+        if InitializeAcl(new_acl, (buffer.len() * 4) as u32, ACL_REVISION) == 0 {
+            return Err(anyhow!("InitializeAcl failed for {}", path.display()));
+        }
+        for ace in kept {
+            let ace_size = (*(ace as *const ACE_HEADER)).AceSize as u32;
+            if AddAce(new_acl, ACL_REVISION, u32::MAX, ace, ace_size) == 0 {
+                return Err(anyhow!("AddAce failed for {}", path.display()));
+            }
         }
         let code = SetNamedSecurityInfoW(
             to_wide(path).as_ptr() as *mut u16,
@@ -695,14 +738,11 @@ pub unsafe fn revoke_ace(path: &Path, psid: *mut c_void) -> Result<()> {
             DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            p_new_dacl,
+            new_acl,
             std::ptr::null_mut(),
         );
         acl_api_result(path, "SetNamedSecurityInfoW", code)
-    });
-    if !p_new_dacl.is_null() {
-        LocalFree(p_new_dacl as HLOCAL);
-    }
+    })();
     if !p_sd.is_null() {
         LocalFree(p_sd as HLOCAL);
     }
@@ -710,6 +750,41 @@ pub unsafe fn revoke_ace(path: &Path, psid: *mut c_void) -> Result<()> {
 }
 const CONTAINER_INHERIT_ACE: u32 = 0x2;
 const OBJECT_INHERIT_ACE: u32 = 0x1;
+
+// Read and run, nothing else.
+const READ_ALLOW_MASK: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+
+/// Ensure all provided SIDs have a read allow ACE on the directory and
+/// everything under it. Returns true if any ACE was added.
+///
+/// # Safety
+/// Caller must pass valid SID pointers and an existing directory.
+pub unsafe fn ensure_allow_read_aces(path: &Path, sids: &[*mut c_void]) -> Result<bool> {
+    ensure_allow_mask_aces_with_inheritance_impl(
+        path,
+        sids,
+        READ_ALLOW_MASK,
+        FILE_DELETE_CHILD,
+        SET_ACCESS,
+        CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
+    )
+}
+
+/// Ensure the SID has a read allow ACE on a single file.
+/// Returns true if an ACE was added.
+///
+/// # Safety
+/// Caller must pass a valid SID pointer and an existing file path.
+pub unsafe fn ensure_allow_read_ace_on_file(path: &Path, sid: *mut c_void) -> Result<bool> {
+    ensure_allow_mask_aces_with_inheritance_impl(
+        path,
+        &[sid],
+        READ_ALLOW_MASK,
+        FILE_DELETE_CHILD,
+        SET_ACCESS,
+        0,
+    )
+}
 
 /// Ensure the SID has a write-capable allow ACE on a single file.
 /// Returns true if an ACE was added.

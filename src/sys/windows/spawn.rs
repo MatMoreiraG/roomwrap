@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Start the command with the restricted token, inside a job object that
-//! kills the whole process tree when the run ends, and wait for it.
+//! Start the command in its app container, inside a job object that kills
+//! the whole process tree when the run ends, and wait for it.
 
 use std::ffi::c_void;
 use std::path::Path;
@@ -29,7 +29,7 @@ use windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 use windows_sys::Win32::System::JobObjects::JobObjectExtendedLimitInformation;
 use windows_sys::Win32::System::JobObjects::SetInformationJobObject;
 use windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT;
-use windows_sys::Win32::System::Threading::CreateProcessAsUserW;
+use windows_sys::Win32::System::Threading::CreateProcessW;
 use windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT;
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 use windows_sys::Win32::System::Threading::INFINITE;
@@ -133,12 +133,14 @@ fn inheritable_std_handles() -> [HANDLE; 3] {
     })
 }
 
-/// Run `argv` with `token` and return its exit code.
+/// Run `argv` in the app container `container` with `capabilities` and
+/// return its exit code.
 ///
 /// # Safety
-/// `token` must be a valid primary token handle that stays open for the call.
-pub(crate) unsafe fn run_with_token(
-    token: HANDLE,
+/// `container` and every capability must be valid SIDs for the whole call.
+pub(crate) unsafe fn run_in_container(
+    container: *mut c_void,
+    capabilities: &[*mut c_void],
     argv: &[String],
     cwd: &Path,
     env: &[(String, String)],
@@ -153,9 +155,11 @@ pub(crate) unsafe fn run_with_token(
         }
     }
 
-    let attr_count = if inherited.is_empty() { 1 } else { 2 };
+    let attr_count = if inherited.is_empty() { 2 } else { 3 };
     let mut attrs = ProcThreadAttributeList::new(attr_count)
         .map_err(|e| Error::Setup(format!("process attribute list: {e}")))?;
+    unsafe { attrs.set_security_capabilities(container, capabilities) }
+        .map_err(|e| Error::Setup(format!("app container attribute: {e}")))?;
     attrs
         .set_job(job.0)
         .map_err(|e| Error::Setup(format!("process job attribute: {e}")))?;
@@ -186,8 +190,7 @@ pub(crate) unsafe fn run_with_token(
         SetConsoleCtrlHandler(Some(ignore_interrupts), 1);
     }
     let ok = unsafe {
-        CreateProcessAsUserW(
-            token,
+        CreateProcessW(
             std::ptr::null(),
             command_line_w.as_mut_ptr(),
             std::ptr::null(),

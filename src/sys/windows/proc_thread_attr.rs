@@ -5,15 +5,20 @@
 // LICENSES/Apache-2.0.txt and NOTICE).
 //
 // Modified by the roomwrap authors: kept the handle-list and job-list
-// attributes, removed the pseudoconsole and desktop app policy attributes.
+// attributes, removed the pseudoconsole and desktop app policy attributes,
+// added the security-capabilities attribute for app containers.
 
 use std::ffi::c_void;
 use std::io;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Security::SECURITY_CAPABILITIES;
+use windows_sys::Win32::Security::SID_AND_ATTRIBUTES;
+use windows_sys::Win32::System::SystemServices::SE_GROUP_ENABLED;
 use windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList;
 use windows_sys::Win32::System::Threading::InitializeProcThreadAttributeList;
 use windows_sys::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST;
+use windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES;
 use windows_sys::Win32::System::Threading::UpdateProcThreadAttribute;
 
 const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
@@ -23,6 +28,8 @@ pub struct ProcThreadAttributeList {
     buffer: Vec<u8>,
     handle_list: Vec<HANDLE>,
     job_list: Vec<HANDLE>,
+    capabilities: Vec<SID_AND_ATTRIBUTES>,
+    security_capabilities: Box<SECURITY_CAPABILITIES>,
 }
 
 impl ProcThreadAttributeList {
@@ -48,6 +55,8 @@ impl ProcThreadAttributeList {
             buffer,
             handle_list: Vec::new(),
             job_list: Vec::new(),
+            capabilities: Vec::new(),
+            security_capabilities: Box::default(),
         })
     }
 
@@ -75,6 +84,46 @@ impl ProcThreadAttributeList {
         // SAFETY: `value` points to `self.job_list`, which remains alive while
         // the attribute list can reference it, and `size` covers that slice.
         unsafe { self.update(PROC_THREAD_ATTRIBUTE_JOB_LIST, value, size) }
+    }
+
+    /// Start the process in the app container `container` holding
+    /// `capabilities`, all enabled.
+    ///
+    /// # Safety
+    /// Every SID pointer must stay valid until the process is created.
+    pub unsafe fn set_security_capabilities(
+        &mut self,
+        container: *mut c_void,
+        capabilities: &[*mut c_void],
+    ) -> io::Result<()> {
+        self.capabilities = capabilities
+            .iter()
+            .map(|&sid| SID_AND_ATTRIBUTES {
+                Sid: sid,
+                Attributes: SE_GROUP_ENABLED as u32,
+            })
+            .collect();
+        *self.security_capabilities = SECURITY_CAPABILITIES {
+            AppContainerSid: container,
+            Capabilities: if self.capabilities.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                self.capabilities.as_mut_ptr()
+            },
+            CapabilityCount: self.capabilities.len() as u32,
+            Reserved: 0,
+        };
+        let value = (&mut *self.security_capabilities as *mut SECURITY_CAPABILITIES).cast();
+        let size = std::mem::size_of::<SECURITY_CAPABILITIES>();
+        // SAFETY: `value` points into a box owned by `self`, which outlives
+        // every use of the attribute list.
+        unsafe {
+            self.update(
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                value,
+                size,
+            )
+        }
     }
 
     unsafe fn update(

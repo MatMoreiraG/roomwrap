@@ -1,7 +1,10 @@
 # Upstream
 
-roomwrap's Windows backend starts from the unelevated sandbox in
-[OpenAI Codex](https://github.com/openai/codex).
+roomwrap started from the Windows sandbox in
+[OpenAI Codex](https://github.com/openai/codex). The first backend was a
+port of Codex's unelevated (write-restricted token) mode; roomwrap has since
+moved to its own app container backend, and keeps from Codex only the
+low-level helpers listed below.
 
 | | |
 |---|---|
@@ -22,24 +25,29 @@ local code, so it builds with no Codex crate at all.
 
 | roomwrap file | Upstream file | Changes |
 |---|---|---|
-| `src/sys/windows/token.rs` | `src/token.rs` | Kept the write-restricted token builder; dropped the read-only and sandbox-user variants. |
-| `src/sys/windows/acl.rs` | `src/acl.rs` | Kept write grants, deny-write ACEs and revocation; dropped deny-read, owner and null-device helpers; added a single-file grant. |
-| `src/sys/windows/proc_thread_attr.rs` | `src/proc_thread_attr.rs` | Kept handle-list and job-list attributes; dropped pseudoconsole and desktop app policy. |
+| `src/sys/windows/acl.rs` | `src/acl.rs` | Kept write grants and deny ACEs; dropped owner and null-device helpers; added read grants, single-file grants, a deny-all ACE for hidden paths, and a revocation that also removes deny ACEs. |
+| `src/sys/windows/proc_thread_attr.rs` | `src/proc_thread_attr.rs` | Kept handle-list and job-list attributes; dropped pseudoconsole and desktop app policy; added the app container (security capabilities) attribute. |
 | `src/sys/windows/winutil.rs` | `src/winutil.rs`, `src/cmd_script.rs` | Kept wide strings, argument quoting and error text; extended the `cmd /c SCRIPT` rule to accept switches before `/c`; dropped the account helpers. |
 
-Everything else (the policy model, capability SID derivation, private temp
-directory, process spawning and the CLI) is roomwrap's own code under MPL-2.0.
+Everything else (the app container backend, the policy model, capability
+derivation, private temp directory, process spawning and the bubblewrap-style
+CLI) is roomwrap's own code under MPL-2.0.
 
 ## What was left out on purpose
 
+- Codex's **write-restricted token** mode. Windows only checks a
+  write-restricted token's restricting SIDs for write access, not for
+  `DELETE` or `WRITE_DAC`, so a command could delete or re-permission files
+  it was not allowed to write. roomwrap's CI caught deletes going through;
+  the app container backend replaced it.
 - The **elevated backend** (dedicated local sandbox users, firewall rules,
-  setup helper and service). It is what lets Codex deny reads and network
-  access, but it needs a one-time administrator setup.
+  setup helper and service). It needs a one-time administrator setup;
+  roomwrap gets read and network confinement from app containers instead.
 - ConPTY, private desktops, the IPC runner, telemetry and logging.
 
 ## Updating
 
 1. Diff the files above against the new upstream commit:
-   `git diff 03236f1..<new> -- codex-rs/windows-sandbox-rs/src/{token,acl,proc_thread_attr,winutil,cmd_script}.rs`
+   `git diff 03236f1..<new> -- codex-rs/windows-sandbox-rs/src/{acl,proc_thread_attr,winutil,cmd_script}.rs`
 2. Port the fixes that matter (security fixes first).
 3. Update the commit in this file, in `NOTICE` and in each derived file's header.
