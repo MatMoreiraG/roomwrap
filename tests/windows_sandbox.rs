@@ -127,9 +127,8 @@ fn refuses_changes_to_existing_files_outside() {
     );
     assert!(!out.status.success());
     assert_access_denied(&out);
-    // cmd's del reports access errors on stderr but can still exit 0.
-    let out = cmd_c(fx.roomwrap(), &format!("del /q {}", quoted(&existing)));
-    assert_access_denied(&out);
+    // cmd's del can exit 0 and stay quiet on a denial; check the file instead.
+    let _ = cmd_c(fx.roomwrap(), &format!("del /q {}", quoted(&existing)));
     assert_eq!(fs::read_to_string(&existing).unwrap(), "outside-content");
 }
 
@@ -142,8 +141,7 @@ fn refuses_writes_in_a_read_only_carve_out() {
     assert_access_denied(&out);
     assert!(!target.exists(), "the sandbox wrote inside --ro");
     let keep = fx.path("work/locked/keep.txt");
-    let out = cmd_c(fx.roomwrap(), &format!("del /q {}", quoted(&keep)));
-    assert_access_denied(&out);
+    let _ = cmd_c(fx.roomwrap(), &format!("del /q {}", quoted(&keep)));
     assert_eq!(fs::read_to_string(&keep).unwrap(), "locked");
 }
 
