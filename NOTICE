@@ -1,0 +1,23 @@
+roomwrap
+Copyright 2026 the roomwrap authors
+
+roomwrap is licensed under the Mozilla Public License 2.0 (see LICENSE),
+except for the files listed below.
+
+The following files are derived from OpenAI Codex
+(https://github.com/openai/codex, commit
+03236f1db794b3780121c3ac5701f697858fb5c5, codex-rs/windows-sandbox-rs) and
+remain under the Apache License, Version 2.0 (see LICENSES/Apache-2.0.txt).
+Each of them was modified; its header says how.
+
+  src/sys/windows/acl.rs
+  src/sys/windows/proc_thread_attr.rs
+  src/sys/windows/winutil.rs (also derived from src/cmd_script.rs)
+
+NOTICE file of OpenAI Codex, as it applies to the files above:
+
+  OpenAI Codex
+  Copyright 2025 OpenAI
+
+roomwrap is an independent project. It is not made, endorsed or supported by
+OpenAI, and it is not part of Codex.

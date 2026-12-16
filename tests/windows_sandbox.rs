@@ -1,0 +1,492 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! End-to-end checks: run real commands under roomwrap.exe and check what
+//! the sandbox let through, on the real files. Windows only; this is what
+//! CI relies on.
+
+#![cfg(windows)]
+
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::Output;
+
+const ROOMWRAP: &str = env!("CARGO_BIN_EXE_roomwrap");
+
+/// A fresh directory tree for one test, each with its own profile so tests
+/// running at the same time never share an app container:
+///
+/// - `work/` bound read-write, the working directory
+/// - `work/locked/` bound read-only inside it
+/// - `work/secret/` hidden inside it
+/// - `data/` bound read-only on its own
+/// - `outside/` not bound at all
+struct Fixture {
+    root: PathBuf,
+    profile: String,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir()
+            .join("roomwrap-tests")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for dir in ["work/locked", "work/secret", "data", "outside"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("work/locked/keep.txt"), "locked").unwrap();
+        fs::write(root.join("work/secret/key.txt"), "secret-content").unwrap();
+        fs::write(root.join("work/notes.txt"), "work-content").unwrap();
+        fs::write(root.join("data/data.txt"), "data-content").unwrap();
+        fs::write(root.join("outside/existing.txt"), "outside-content").unwrap();
+        Self {
+            root,
+            profile: format!("rwt-{name}"),
+        }
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.root.join(rel.replace('/', "\\"))
+    }
+
+    fn rules(&self, cmd: &mut Command) {
+        let pair = |cmd: &mut Command, flag: &str, rel: &str| {
+            let p = self.path(rel);
+            cmd.arg(flag).arg(&p).arg(&p);
+        };
+        cmd.arg("--profile").arg(&self.profile);
+        pair(cmd, "--bind", "work");
+        pair(cmd, "--ro-bind", "work/locked");
+        cmd.arg("--tmpfs").arg(self.path("work/secret"));
+        pair(cmd, "--ro-bind", "data");
+    }
+
+    /// roomwrap with the fixture's rules, running in `work`.
+    fn roomwrap(&self) -> Command {
+        let mut cmd = Command::new(ROOMWRAP);
+        self.rules(&mut cmd);
+        cmd.arg("--chdir").arg(self.path("work"));
+        cmd
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let mut cmd = Command::new(ROOMWRAP);
+        self.rules(&mut cmd);
+        let outside = self.path("outside");
+        cmd.arg("--bind")
+            .arg(&outside)
+            .arg(&outside)
+            .arg("--revoke");
+        let _ = cmd.output();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn show(what: &str, output: &Output) {
+    eprintln!(
+        "{what}\nstatus: {:?}\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn cmd_c(mut roomwrap: Command, script: &str) -> Output {
+    roomwrap
+        .arg("--")
+        .arg("cmd.exe")
+        .arg("/d")
+        .arg("/c")
+        .arg(script);
+    let output = roomwrap.output().expect("run roomwrap");
+    show(&format!("script: {script}"), &output);
+    output
+}
+
+fn quoted(path: &Path) -> String {
+    format!("\"{}\"", path.display())
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// cmd prints this when a redirect, `type` or delete hits an ACL denial.
+fn assert_access_denied(out: &Output) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Access is denied"),
+        "expected an access denial, got stderr: {stderr}"
+    );
+}
+
+/// Deletes the paths in `ROOMWRAP_TEST_DELETE` (separated by `|`) with
+/// `std::fs`, the way most programs delete. `try_delete` runs this test's own
+/// binary inside the sandbox to do it, because cmd's `del` fails in any app
+/// container, even where deleting is allowed.
+#[test]
+#[ignore = "helper for try_delete"]
+fn delete_helper() {
+    let Ok(paths) = std::env::var("ROOMWRAP_TEST_DELETE") else {
+        return;
+    };
+    for path in paths.split('|') {
+        let path = Path::new(path);
+        if path.is_dir() {
+            fs::remove_dir_all(path).unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+/// Asserts that `try_delete` failed on an access denial.
+fn assert_delete_denied(out: &Output) {
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("PermissionDenied"),
+        "expected an access denial, got stderr: {stderr}"
+    );
+}
+
+/// Runs `delete_helper` in the fixture's sandbox on `path`.
+fn try_delete(fx: &Fixture, path: &Path) -> Output {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    let mut rw = fx.roomwrap();
+    rw.arg("--ro-bind")
+        .arg(dir)
+        .arg(dir)
+        .arg("--setenv")
+        .arg("ROOMWRAP_TEST_DELETE")
+        .arg(path)
+        .arg("--")
+        .arg(&exe)
+        .args(["delete_helper", "--exact", "--ignored", "--nocapture"]);
+    let output = rw.output().expect("run roomwrap");
+    show(&format!("delete: {}", path.display()), &output);
+    output
+}
+
+#[test]
+fn reads_and_writes_inside_a_bind() {
+    let fx = Fixture::new("bind");
+    let target = fx.path("work/created.txt");
+    let out = cmd_c(
+        fx.roomwrap(),
+        &format!("type notes.txt && echo hello> {}", quoted(&target)),
+    );
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("work-content"));
+    assert_eq!(fs::read_to_string(&target).unwrap().trim(), "hello");
+    let notes = fx.path("work/notes.txt");
+    assert!(try_delete(&fx, &notes).status.success());
+    assert!(!notes.exists());
+    // Deleting a file the command made, and an empty folder, works too.
+    fs::create_dir_all(fx.path("work/empty")).unwrap();
+    assert!(try_delete(&fx, &target).status.success());
+    assert!(try_delete(&fx, &fx.path("work/empty")).status.success());
+    assert!(!target.exists());
+}
+
+#[test]
+fn reads_a_read_only_bind() {
+    let fx = Fixture::new("ro-read");
+    let out = cmd_c(
+        fx.roomwrap(),
+        &format!(
+            "type {} && type {}",
+            quoted(&fx.path("data/data.txt")),
+            quoted(&fx.path("work/locked/keep.txt"))
+        ),
+    );
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("data-content"));
+    assert!(stdout(&out).contains("locked"));
+}
+
+#[test]
+fn refuses_reads_outside_binds() {
+    let fx = Fixture::new("read-outside");
+    let out = cmd_c(
+        fx.roomwrap(),
+        &format!("type {}", quoted(&fx.path("outside/existing.txt"))),
+    );
+    assert!(!out.status.success());
+    assert_access_denied(&out);
+    assert!(!stdout(&out).contains("outside-content"));
+}
+
+#[test]
+fn hides_a_path_inside_a_bind() {
+    let fx = Fixture::new("hide");
+    let key = fx.path("work/secret/key.txt");
+    let out = cmd_c(fx.roomwrap(), &format!("type {}", quoted(&key)));
+    assert!(!out.status.success());
+    assert_access_denied(&out);
+    assert!(!stdout(&out).contains("secret-content"));
+    let out = cmd_c(fx.roomwrap(), "dir /b secret");
+    assert!(!stdout(&out).contains("key.txt"));
+    let _ = cmd_c(fx.roomwrap(), "rmdir /s /q secret & move secret gone");
+    assert_delete_denied(&try_delete(&fx, &key));
+    assert_delete_denied(&try_delete(&fx, &fx.path("work/secret")));
+    assert_eq!(fs::read_to_string(&key).unwrap(), "secret-content");
+}
+
+#[test]
+fn refuses_writes_and_deletes_outside_binds() {
+    let fx = Fixture::new("write-outside");
+    let target = fx.path("outside/forbidden.txt");
+    let out = cmd_c(fx.roomwrap(), &format!("echo nope> {}", quoted(&target)));
+    assert!(!out.status.success());
+    assert_access_denied(&out);
+    assert!(!target.exists(), "the sandbox wrote outside its binds");
+    let existing = fx.path("outside/existing.txt");
+    let _ = cmd_c(
+        fx.roomwrap(),
+        &format!(
+            "echo changed>> {0} & del /q {0} & rmdir /s /q {1}",
+            quoted(&existing),
+            quoted(&fx.path("outside"))
+        ),
+    );
+    assert_delete_denied(&try_delete(&fx, &existing));
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "outside-content");
+}
+
+#[test]
+fn refuses_writes_and_deletes_in_a_read_only_bind_inside_a_bind() {
+    let fx = Fixture::new("carve-out");
+    let target = fx.path("work/locked/new.txt");
+    let out = cmd_c(fx.roomwrap(), &format!("echo nope> {}", quoted(&target)));
+    assert!(!out.status.success());
+    assert_access_denied(&out);
+    assert!(!target.exists(), "the sandbox wrote inside --ro-bind");
+    let keep = fx.path("work/locked/keep.txt");
+    let _ = cmd_c(
+        fx.roomwrap(),
+        "echo changed>> locked\\keep.txt & del /q locked\\keep.txt & \
+         move locked\\keep.txt moved.txt & rmdir /s /q locked & move locked gone",
+    );
+    assert_delete_denied(&try_delete(&fx, &keep));
+    assert_delete_denied(&try_delete(&fx, &fx.path("work/locked")));
+    assert_eq!(fs::read_to_string(&keep).unwrap(), "locked");
+}
+
+#[test]
+fn refuses_writes_and_deletes_in_a_read_only_bind() {
+    let fx = Fixture::new("ro-write");
+    let data = fx.path("data/data.txt");
+    let out = cmd_c(
+        fx.roomwrap(),
+        &format!("echo nope> {}", quoted(&fx.path("data/new.txt"))),
+    );
+    assert!(!out.status.success());
+    assert_access_denied(&out);
+    let _ = cmd_c(
+        fx.roomwrap(),
+        &format!("echo changed>> {0} & del /q {0}", quoted(&data)),
+    );
+    assert_delete_denied(&try_delete(&fx, &data));
+    assert_eq!(fs::read_to_string(&data).unwrap(), "data-content");
+    assert!(!fx.path("data/new.txt").exists());
+}
+
+#[test]
+fn grants_do_not_carry_over_to_runs_without_them() {
+    let fx = Fixture::new("stale");
+    let outside = fx.path("outside");
+    let mut wide = fx.roomwrap();
+    wide.arg("--bind").arg(&outside).arg(&outside);
+    let out = cmd_c(
+        wide,
+        &format!("type {}", quoted(&fx.path("outside/existing.txt"))),
+    );
+    assert!(stdout(&out).contains("outside-content"));
+    let out = cmd_c(
+        fx.roomwrap(),
+        &format!("type {}", quoted(&fx.path("outside/existing.txt"))),
+    );
+    assert_access_denied(&out);
+    assert!(!stdout(&out).contains("outside-content"));
+}
+
+fn curl(mut roomwrap: Command) -> Output {
+    roomwrap.args([
+        "--",
+        "curl.exe",
+        "-sS",
+        "--max-time",
+        "20",
+        "-I",
+        "https://www.microsoft.com/",
+    ]);
+    let out = roomwrap.output().expect("run roomwrap");
+    show("curl", &out);
+    out
+}
+
+#[test]
+fn unshare_net_cuts_the_network() {
+    let fx = Fixture::new("no-net");
+    let mut rw = fx.roomwrap();
+    rw.arg("--unshare-net");
+    let out = curl(rw);
+    assert!(!out.status.success(), "curl reached the network");
+    assert_ne!(out.status.code(), Some(125));
+}
+
+#[test]
+fn network_is_on_by_default() {
+    let fx = Fixture::new("net");
+    let out = curl(fx.roomwrap());
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout(&out).contains("HTTP/"));
+}
+
+#[test]
+fn can_write_to_nul() {
+    let fx = Fixture::new("nul");
+    let out = cmd_c(fx.roomwrap(), "echo discarded> NUL && echo after");
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("after"));
+}
+
+#[test]
+fn passes_the_exit_code_through() {
+    let fx = Fixture::new("exit-code");
+    let out = cmd_c(fx.roomwrap(), "exit 7");
+    assert_eq!(out.status.code(), Some(7));
+}
+
+#[test]
+fn gives_each_run_its_own_temp_dir() {
+    let fx = Fixture::new("temp");
+    let script = "echo tmp> \"%TEMP%\\probe.txt\" && type \"%TEMP%\\probe.txt\" && echo [%TEMP%]";
+    let first = cmd_c(fx.roomwrap(), script);
+    let second = cmd_c(fx.roomwrap(), script);
+    let temp_of = |out: &Output| {
+        assert!(out.status.success());
+        let text = stdout(out);
+        assert!(text.contains("tmp"));
+        let start = text.find('[').unwrap() + 1;
+        let end = text.find(']').unwrap();
+        PathBuf::from(&text[start..end])
+    };
+    let (a, b) = (temp_of(&first), temp_of(&second));
+    assert_ne!(a, b, "two runs shared a temp dir");
+    assert!(
+        a.to_string_lossy().contains("rw.rwt-temp."),
+        "{}",
+        a.display()
+    );
+    assert!(
+        !a.exists(),
+        "the temp dir outlived its run: {}",
+        a.display()
+    );
+}
+
+/// Not a check: prints what the container sees, to debug CI failures.
+#[test]
+fn sets_and_removes_environment_variables() {
+    let fx = Fixture::new("env");
+    let mut rw = fx.roomwrap();
+    rw.env("ROOMWRAP_SECRET", "leak")
+        .arg("--setenv")
+        .arg("ROOMWRAP_FOO")
+        .arg("bar")
+        .arg("--unsetenv")
+        .arg("ROOMWRAP_SECRET");
+    let out = cmd_c(rw, "echo [%ROOMWRAP_FOO%] [%ROOMWRAP_SECRET%]");
+    assert!(out.status.success());
+    let stdout = stdout(&out);
+    assert!(stdout.contains("[bar]"));
+    assert!(stdout.contains("[%ROOMWRAP_SECRET%]"));
+}
+
+#[test]
+fn child_processes_inherit_the_confinement() {
+    let fx = Fixture::new("grandchild");
+    let target = fx.path("outside/grandchild.txt");
+    let out = cmd_c(
+        fx.roomwrap(),
+        &format!(
+            "cmd.exe /d /c \"type {} & echo nope> {}\"",
+            fx.path("outside/existing.txt").display(),
+            target.display()
+        ),
+    );
+    assert_access_denied(&out);
+    assert!(!stdout(&out).contains("outside-content"));
+    assert!(!target.exists(), "a grandchild wrote outside the binds");
+}
+
+#[test]
+fn powershell_runs_and_stays_confined() {
+    let fx = Fixture::new("powershell");
+    let inside = fx.path("work/ps.txt");
+    let outside = fx.path("outside/ps.txt");
+    let mut rw = fx.roomwrap();
+    rw.arg("--")
+        .arg("powershell.exe")
+        .arg("-NoProfile")
+        .arg("-NonInteractive")
+        .arg("-Command")
+        .arg(format!(
+            "Set-Content -LiteralPath '{}' -Value ok; \
+             try {{ Set-Content -LiteralPath '{}' -Value nope -ErrorAction Stop; exit 3 }} catch {{ exit 0 }}",
+            inside.display(),
+            outside.display()
+        ));
+    let out = rw.output().expect("run roomwrap");
+    show("powershell", &out);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(fs::read_to_string(&inside).unwrap().trim(), "ok");
+    assert!(!outside.exists());
+}
+
+#[test]
+fn unsupported_bwrap_options_warn_or_refuse() {
+    let fx = Fixture::new("unsupported");
+    let marker = fx.path("work/ran.txt");
+    let mut rw = fx.roomwrap();
+    rw.args(["--unshare-pid", "--die-with-parent", "--unshare-user"]);
+    let out = cmd_c(rw, &format!("echo ran> {}", quoted(&marker)));
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("warning: --unshare-pid ignored"));
+    fs::remove_file(&marker).unwrap();
+
+    for flag in [vec!["--symlink", "a", "b"], vec!["--seccomp", "3"]] {
+        let mut rw = fx.roomwrap();
+        rw.args(&flag);
+        let out = cmd_c(rw, &format!("echo ran> {}", quoted(&marker)));
+        assert_eq!(out.status.code(), Some(125), "flag {flag:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("not supported"));
+        assert!(!marker.exists(), "command ran despite {flag:?}");
+    }
+}
+
+#[test]
+fn refuses_a_missing_bind_and_a_moved_one() {
+    let fx = Fixture::new("missing");
+    let missing = fx.path("does-not-exist");
+    let mut rw = Command::new(ROOMWRAP);
+    rw.arg("--bind").arg(&missing).arg(&missing);
+    assert_eq!(cmd_c(rw, "exit 0").status.code(), Some(125));
+
+    let mut rw = Command::new(ROOMWRAP);
+    rw.arg("--bind-try").arg(&missing).arg(&missing);
+    assert_eq!(cmd_c(rw, "exit 0").status.code(), Some(0));
+
+    let mut rw = Command::new(ROOMWRAP);
+    rw.arg("--bind").arg(fx.path("work")).arg(fx.path("data"));
+    assert_eq!(cmd_c(rw, "exit 0").status.code(), Some(125));
+}
