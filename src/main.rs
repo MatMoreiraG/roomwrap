@@ -53,6 +53,9 @@ roomwrap options:
   --profile NAME           app container and grants to use (default: default)
   --revoke                 with the same path options and no COMMAND: remove
                            the ACL entries runs left on those paths, then exit
+  --allow-loopback         alone, as an administrator, once (an installer
+                           does it): let runs with network reach localhost
+  --disallow-loopback      alone, as an administrator: undo --allow-loopback
   -h, --help               show this help
   --version                show the version
 
@@ -64,6 +67,8 @@ enum Action {
     Version,
     Run(Policy, Command),
     Revoke(Policy),
+    /// `true` for `--allow-loopback`, `false` for `--disallow-loopback`.
+    Loopback(bool),
 }
 
 /// What roomwrap does with a bubblewrap option it cannot honor.
@@ -154,6 +159,7 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
     // Environment changes in order; the last one for a variable wins.
     let mut env_ops: Vec<(String, Option<String>)> = Vec::new();
     let mut revoke = false;
+    let first = args.first().cloned().unwrap_or_default();
     let mut iter = args.into_iter();
     let mut argv: Vec<String> = Vec::new();
 
@@ -169,6 +175,12 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
                 break;
             }
             "-h" | "--help" => return Ok((Action::Help, warnings)),
+            "--allow-loopback" | "--disallow-loopback" => {
+                if iter.next().is_some() || !argv.is_empty() || flag != first {
+                    return Err(format!("{flag} takes no other options"));
+                }
+                return Ok((Action::Loopback(flag == "--allow-loopback"), warnings));
+            }
             "--version" => return Ok((Action::Version, warnings)),
             "--bind" | "--bind-try" | "--dev-bind" | "--dev-bind-try" | "--ro-bind"
             | "--ro-bind-try" => {
@@ -286,6 +298,20 @@ fn main() -> ExitCode {
                 ExitCode::from(ROOMWRAP_FAILURE)
             }
         },
+        Action::Loopback(allow) => {
+            let result = if allow {
+                roomwrap::allow_loopback()
+            } else {
+                roomwrap::disallow_loopback()
+            };
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("roomwrap: {e}");
+                    ExitCode::from(ROOMWRAP_FAILURE)
+                }
+            }
+        }
         Action::Run(policy, command) => match roomwrap::run(&policy, &command) {
             // Windows exit codes are 32-bit; std::process::exit keeps them whole.
             Ok(code) => std::process::exit(code as i32),
@@ -451,6 +477,20 @@ mod tests {
         assert_eq!(
             parse(args(&["--revoke", "cmd"])).unwrap_err(),
             "--revoke takes no command"
+        );
+    }
+
+    #[test]
+    fn loopback_flags_stand_alone() {
+        assert_eq!(action(&["--allow-loopback"]), Action::Loopback(true));
+        assert_eq!(action(&["--disallow-loopback"]), Action::Loopback(false));
+        assert_eq!(
+            parse(args(&["--allow-loopback", "cmd"])).unwrap_err(),
+            "--allow-loopback takes no other options"
+        );
+        assert_eq!(
+            parse(args(&["--unshare-net", "--disallow-loopback"])).unwrap_err(),
+            "--disallow-loopback takes no other options"
         );
     }
 

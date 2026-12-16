@@ -65,3 +65,17 @@ pub fn revoke(policy: &Policy) -> Result<(), Error> {
     policy.validate()?;
     sys::revoke(policy)
 }
+
+/// Let runs with the network on reach `localhost`, as a bubblewrap sandbox
+/// sharing the network can. Windows blocks loopback for app containers
+/// unless an administrator exempts them, so this needs an elevated process;
+/// do it once, at install time. It lasts until [`disallow_loopback`].
+pub fn allow_loopback() -> Result<(), Error> {
+    sys::allow_loopback()
+}
+
+/// Undo [`allow_loopback`], for example when uninstalling. Needs an
+/// elevated process.
+pub fn disallow_loopback() -> Result<(), Error> {
+    sys::disallow_loopback()
+}

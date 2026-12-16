@@ -116,6 +116,24 @@ impl Sid {
         })
     }
 
+    /// The SID Windows gives the app container `name`, whether or not its
+    /// profile exists.
+    pub(crate) fn container_sid(name: &str) -> Result<Self, Error> {
+        let wide = to_wide(name);
+        let mut ptr: PSID = std::ptr::null_mut();
+        let hr = unsafe { DeriveAppContainerSidFromAppContainerName(wide.as_ptr(), &mut ptr) };
+        if hr < 0 {
+            return Err(Error::Setup(format!(
+                "app container {name}: {}",
+                hresult(hr)
+            )));
+        }
+        Ok(Self {
+            ptr,
+            free: Free::Sid,
+        })
+    }
+
     /// The SID of the app container `name`, creating its profile if needed.
     pub(crate) fn container(name: &str) -> Result<Self, Error> {
         let wide = to_wide(name);

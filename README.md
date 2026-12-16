@@ -17,7 +17,8 @@ roomwrap --bind C:\work\repo C:\work\repo ^
 - It takes **bubblewrap's options**, with Windows paths, so a `bwrap` command
   line moves over with few changes. The table below says what each option
   does here.
-- **No administrator rights** and no setup.
+- **No administrator rights** to run. One optional setup step, run once as
+  an administrator, lets commands reach `localhost` (see below).
 - Any app can call `roomwrap.exe`; Rust apps can also use the `roomwrap`
   crate. It was started for [roomia](https://github.com/matmoreirag/roomia),
   which uses bubblewrap on Linux.
@@ -31,7 +32,7 @@ roomwrap --bind C:\work\repo C:\work\repo ^
 |---|---|---|
 | Your files | Read and write `--bind` paths, read `--ro-bind` paths | Read, write or delete anything else, and anything under `--tmpfs` |
 | Windows itself | Read and run system files (`C:\Windows`, `Program Files`), the way Windows lets every app container | Write there |
-| Network | Internet and local network (default) | Everything with `--unshare-net`; loopback (`localhost`) always, see below |
+| Network | Internet, local network and, after the one-time setup, `localhost` (default) | Everything with `--unshare-net`, `localhost` included |
 | Temp | Its own `TEMP`/`TMP`, empty at start, deleted after the run | Your `TEMP` |
 | Processes | Start children, which stay in the sandbox | Outlive the run: the whole tree is killed when the command exits |
 | Environment | What you pass, changed by `--setenv`, `--unsetenv`, `--clearenv` | |
@@ -51,7 +52,7 @@ above them, and for the same path the last rule wins.
 | `--ro-bind-try SRC DEST` | Same, skipped when SRC does not exist |
 | `--remount-ro DEST` | Read-only, like `--ro-bind DEST DEST` |
 | `--tmpfs DEST` | DEST becomes **inaccessible**, even inside a `--bind`. It is not replaced by an empty writable directory; use `TEMP` for scratch space |
-| `--unshare-net` | No network |
+| `--unshare-net` | No network. Unlike bwrap, which gives the sandbox its own `lo`, this blocks `localhost` too |
 | `--share-net` | Network (the default); undoes `--unshare-net`/`--unshare-all` |
 | `--unshare-all` | No network; the other namespaces are covered or ignored as below |
 | `--unshare-user`, `--unshare-user-try` | Accepted: the container already runs as its own identity |
@@ -84,9 +85,31 @@ roomwrap's own options:
 | `--hide PATH` | Same as `--tmpfs PATH` |
 | `--profile NAME` | Scope of the grants (default `default`); give each app its own |
 | `--revoke` | With the same path options and no command: remove the ACL entries runs left on those paths, then exit |
+| `--allow-loopback` | Alone, as an administrator, once: let commands with the network on reach `localhost` (see below) |
+| `--disallow-loopback` | Alone, as an administrator: undo `--allow-loopback` |
 
 roomwrap exits with the command's exit code, or **125** when roomwrap itself
 fails (missing path, refused option, setup error).
+
+### Reaching localhost
+
+Windows blocks `localhost` for app containers unless an administrator
+exempts them, which bwrap never needs. Run this once, from an elevated
+prompt, and every later run with the network on can reach `localhost`, with
+no administrator rights:
+
+```
+roomwrap --allow-loopback
+```
+
+An installer should do this step, so users see one administrator prompt at
+install time and never again; the
+[roomia](https://github.com/matmoreirag/roomia) Windows installer will ship
+roomwrap and run it. `roomwrap --disallow-loopback` undoes it, for an
+uninstaller. From Rust: `roomwrap::allow_loopback()` and
+`roomwrap::disallow_loopback()`.
+
+Without it, everything else works and only `localhost` is refused.
 
 ### From Rust
 
@@ -122,7 +145,11 @@ On other platforms the crate compiles but `run` returns `Error::Unsupported`.
   the entries for this run's capabilities: its inherited entries are copied
   in as its own, minus those, and inheritance is cut. When the run ends it
   gets back the entries it had and inherits again.
-- No network capability means no network.
+- No network capability means no network. With the network on, the container
+  takes one of 16 fixed names (`rw.loopback.0` to `rw.loopback.15`), held by
+  a named mutex for the run; `--allow-loopback` exempts those names from the
+  loopback block. Its profile is still created fresh and deleted after the
+  run, so `TEMP` stays private.
 - A **job object** kills the whole process tree when the command exits.
 
 Some low-level helpers come from OpenAI Codex's Windows sandbox; see
@@ -130,10 +157,12 @@ Some low-level helpers come from OpenAI Codex's Windows sandbox; see
 
 ## Limits
 
-- **Loopback is blocked.** Windows does not let an app container reach
-  `localhost` unless an administrator exempts it
-  (`CheckNetIsolation LoopbackExempt`), and a fresh container per run cannot
-  be exempted ahead of time.
+- **`localhost` needs the one-time setup** above. Without it, runs reach the
+  internet but not `localhost`. With it, at most 16 runs with the network on
+  (per user session) reach `localhost` at once; more runs still start, without
+  `localhost`.
+- **`--unshare-net` blocks `localhost` too.** bwrap gives the sandbox its own
+  loopback; Windows has no private loopback per container.
 - **cmd's `del` fails in an app container**, even where deleting is allowed
   (we see this with full permissions granted). Programs that delete through
   the Windows API (git, cargo, .NET, PowerShell's `[IO.File]::Delete`,
