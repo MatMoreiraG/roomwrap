@@ -12,6 +12,7 @@ use std::process::ExitCode;
 
 use roomwrap::Access;
 use roomwrap::Command;
+use roomwrap::Desktop;
 use roomwrap::Network;
 use roomwrap::Policy;
 
@@ -25,8 +26,9 @@ usage: roomwrap [OPTIONS...] [--] COMMAND [ARGS...]
 Run COMMAND in a fresh Windows app container. Like a new bwrap sandbox, it
 starts with access to none of your files (Windows itself stays readable)
 and uses only what the options below give it. TEMP and TMP point to the
-container's own folder, deleted after the run, and everything the command
-starts is killed when it exits. No administrator rights needed.
+container's own folder, deleted after the run, its windows go to a desktop
+of its own, and everything the command starts is killed when it exits. No
+administrator rights needed.
 
 bubblewrap options (SRC and DEST must be the same path; Windows can't remap):
   --bind SRC DEST          read and write SRC
@@ -50,6 +52,8 @@ bubblewrap options (SRC and DEST must be the same path; Windows can't remap):
 
 roomwrap options:
   --hide PATH              same as --tmpfs PATH
+  --share-desktop          use your desktop: COMMAND's windows show up, and it
+                           can see your windows and use your clipboard
   --profile NAME           app container and grants to use (default: default)
   --revoke                 with the same path options and no COMMAND: remove
                            the ACL entries runs left on those paths, then exit
@@ -189,6 +193,7 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
             "--tmpfs" | "--hide" => policy = policy.hide(value(&mut iter, flag)?),
             "--unshare-net" | "--unshare-all" => policy = policy.network(Network::Deny),
             "--share-net" => policy = policy.network(Network::Allow),
+            "--share-desktop" => policy = policy.desktop(Desktop::Shared),
             "--chdir" => chdir = Some(PathBuf::from(value(&mut iter, flag)?)),
             "--setenv" => {
                 let key = value(&mut iter, flag)?;
@@ -387,6 +392,14 @@ mod tests {
                 "c"
             ]),
             Action::Run(Policy::new(), Command::new("c").env_clear().env("B", "2"))
+        );
+    }
+
+    #[test]
+    fn share_desktop_opts_out_of_the_private_desktop() {
+        assert_eq!(
+            action(&["--share-desktop", "c"]),
+            Action::Run(Policy::new().desktop(Desktop::Shared), Command::new("c"))
         );
     }
 

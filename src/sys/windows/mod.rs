@@ -21,11 +21,14 @@
 //! also gets a fresh container, so TEMP and TMP, which Windows points at the
 //! container's own folder, are private to the run.
 //!
-//! The network is cut off by leaving out the network capabilities.
+//! The network is cut off by leaving out the network capabilities, and the
+//! command starts on a window station and desktop of the run's own (see
+//! `desktop`) unless the policy shares the user's.
 
 mod acl;
 mod appcontainer;
 mod carve;
+mod desktop;
 mod proc_thread_attr;
 mod spawn;
 mod winutil;
@@ -36,6 +39,7 @@ use std::path::PathBuf;
 
 use crate::Access;
 use crate::Command;
+use crate::Desktop;
 use crate::Error;
 use crate::ExitCode;
 use crate::Network;
@@ -181,6 +185,7 @@ fn prepare(profile: &str, rules: &[(PathBuf, Access)]) -> Result<Vec<Sid>, Error
 /// A fresh app container for one run, deleted when dropped.
 struct Container {
     name: String,
+    run_id: String,
     sid: Sid,
 }
 
@@ -195,7 +200,7 @@ impl Container {
         let run_id: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
         let name = policy.container_name(&run_id);
         let sid = Sid::container(&name)?;
-        Ok(Self { name, sid })
+        Ok(Self { name, run_id, sid })
     }
 }
 
@@ -263,10 +268,26 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
     caps.push(nul.as_ptr());
     caps.extend(network.iter().map(Sid::as_ptr));
 
+    let mut desktop = match policy.desktop {
+        Desktop::Private => Some(desktop::PrivateDesktop::create(
+            &container.run_id,
+            container.sid.as_ptr(),
+        )?),
+        Desktop::Shared => None,
+    };
+
     let env = command.environment(std::env::vars().collect());
     let code = unsafe {
-        spawn::run_in_container(container.sid.as_ptr(), &caps, &command.argv, &cwd, &env)
+        spawn::run_in_container(
+            container.sid.as_ptr(),
+            &caps,
+            &command.argv,
+            &cwd,
+            &env,
+            desktop.as_mut().map(desktop::PrivateDesktop::name),
+        )
     };
+    drop(desktop);
     drop(acls);
     drop(container);
     code

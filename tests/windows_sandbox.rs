@@ -156,23 +156,102 @@ fn assert_delete_denied(out: &Output) {
     );
 }
 
-/// Runs `delete_helper` in the fixture's sandbox on `path`.
-fn try_delete(fx: &Fixture, path: &Path) -> Output {
+/// Runs the ignored test `helper` of this binary inside `rw`, which gets
+/// read access to the binary's folder.
+fn run_helper(mut rw: Command, helper: &str) -> Output {
     let exe = std::env::current_exe().unwrap();
     let dir = exe.parent().unwrap();
-    let mut rw = fx.roomwrap();
     rw.arg("--ro-bind")
         .arg(dir)
         .arg(dir)
-        .arg("--setenv")
-        .arg("ROOMWRAP_TEST_DELETE")
-        .arg(path)
         .arg("--")
         .arg(&exe)
-        .args(["delete_helper", "--exact", "--ignored", "--nocapture"]);
+        .args([helper, "--exact", "--ignored", "--nocapture"]);
     let output = rw.output().expect("run roomwrap");
-    show(&format!("delete: {}", path.display()), &output);
+    show(&format!("helper: {helper}"), &output);
     output
+}
+
+/// Runs `delete_helper` in the fixture's sandbox on `path`.
+fn try_delete(fx: &Fixture, path: &Path) -> Output {
+    let mut rw = fx.roomwrap();
+    rw.arg("--setenv").arg("ROOMWRAP_TEST_DELETE").arg(path);
+    eprintln!("delete: {}", path.display());
+    run_helper(rw, "delete_helper")
+}
+
+/// Prints the name of the window station it runs on.
+#[test]
+#[ignore = "helper for the desktop tests"]
+fn station_helper() {
+    use windows_sys::Win32::System::StationsAndDesktops::GetProcessWindowStation;
+    use windows_sys::Win32::System::StationsAndDesktops::GetUserObjectInformationW;
+    use windows_sys::Win32::System::StationsAndDesktops::UOI_NAME;
+    let mut name = [0u16; 256];
+    let mut needed = 0u32;
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            GetProcessWindowStation(),
+            UOI_NAME,
+            name.as_mut_ptr().cast(),
+            (name.len() * 2) as u32,
+            &mut needed,
+        )
+    };
+    assert_ne!(ok, 0, "GetUserObjectInformationW failed");
+    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    println!("station=[{}]", String::from_utf16_lossy(&name[..len]));
+}
+
+fn station(out: &Output) -> String {
+    let text = stdout(out);
+    let start = text.find("station=[").expect("station name in the output") + 9;
+    let end = start + text[start..].find(']').unwrap();
+    text[start..end].to_string()
+}
+
+#[test]
+fn runs_on_a_window_station_of_its_own() {
+    let fx = Fixture::new("desktop");
+    let out = run_helper(fx.roomwrap(), "station_helper");
+    assert!(out.status.success());
+    let private = station(&out);
+    assert!(private.starts_with("roomwrap-"), "station {private}");
+
+    let mut shared = fx.roomwrap();
+    shared.arg("--share-desktop");
+    let out = run_helper(shared, "station_helper");
+    assert!(out.status.success());
+    assert!(!station(&out).starts_with("roomwrap-"));
+}
+
+#[test]
+fn cannot_read_your_clipboard() {
+    let fx = Fixture::new("clipboard");
+    let secret = "roomwrap-clipboard-secret";
+    let ps = |script: &str| {
+        Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .output()
+            .unwrap()
+    };
+    ps(&format!("Set-Clipboard -Value {secret}"));
+    let host = stdout(&ps("Get-Clipboard"));
+    if !host.contains(secret) {
+        eprintln!("this session has no clipboard ({host:?}); skipping");
+        return;
+    }
+    let mut rw = fx.roomwrap();
+    rw.args([
+        "--",
+        "powershell",
+        "-NoProfile",
+        "-Command",
+        "Get-Clipboard",
+    ]);
+    let out = rw.output().unwrap();
+    show("sandbox: Get-Clipboard", &out);
+    assert!(!stdout(&out).contains(secret));
 }
 
 #[test]

@@ -134,7 +134,8 @@ fn inheritable_std_handles() -> [HANDLE; 3] {
 }
 
 /// Run `argv` in the app container `container` with `capabilities` and
-/// return its exit code.
+/// return its exit code. `desktop`, when given, is the NUL-terminated
+/// `station\desktop` to start it on.
 ///
 /// # Safety
 /// `container` and every capability must be valid SIDs for the whole call.
@@ -144,6 +145,7 @@ pub(crate) unsafe fn run_in_container(
     argv: &[String],
     cwd: &Path,
     env: &[(String, String)],
+    desktop: Option<*mut u16>,
 ) -> Result<u32, Error> {
     let job = create_kill_on_close_job()?;
 
@@ -179,6 +181,9 @@ pub(crate) unsafe fn run_in_container(
         si.StartupInfo.hStdError = std_handles[2];
     }
     si.lpAttributeList = attrs.as_mut_ptr();
+    if let Some(desktop) = desktop {
+        si.StartupInfo.lpDesktop = desktop;
+    }
 
     let command_line = argv_to_command_line(argv);
     let mut command_line_w = to_wide(&command_line);

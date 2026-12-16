@@ -8,7 +8,8 @@
 //! The command runs in a Windows app container. Like a fresh bubblewrap
 //! sandbox it starts with access to none of the user's files: it can read
 //! and write only what the [`Policy`] binds, it can be kept off the network,
-//! and its whole process tree is killed when the run ends. Nothing needs
+//! its windows go to a desktop of its own, away from the user's windows and
+//! clipboard, and its whole process tree is killed when the run ends. Nothing needs
 //! administrator rights.
 //!
 //! ```no_run
@@ -36,6 +37,7 @@ pub use error::Error;
 pub use policy::Access;
 pub use policy::Command;
 pub use policy::DEFAULT_PROFILE;
+pub use policy::Desktop;
 pub use policy::MAX_PROFILE_LEN;
 pub use policy::Network;
 pub use policy::Policy;
