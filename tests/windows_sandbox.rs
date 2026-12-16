@@ -35,7 +35,7 @@ impl Fixture {
     }
 
     fn path(&self, rel: &str) -> PathBuf {
-        self.root.join(rel)
+        self.root.join(rel.replace('/', "\\"))
     }
 
     /// roomwrap with `work` writable and `work/locked` read-only.
@@ -89,6 +89,15 @@ fn quoted(path: &Path) -> String {
     format!("\"{}\"", path.display())
 }
 
+/// cmd prints this when a redirect or delete hits an ACL denial.
+fn assert_access_denied(out: &Output) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Access is denied"),
+        "expected an access denial, got stderr: {stderr}"
+    );
+}
+
 #[test]
 fn writes_inside_a_writable_path() {
     let fx = Fixture::new("write-inside");
@@ -104,6 +113,7 @@ fn refuses_writes_outside_writable_paths() {
     let target = fx.path("outside/forbidden.txt");
     let out = cmd_c(fx.roomwrap(), &format!("echo nope> {}", quoted(&target)));
     assert!(!out.status.success());
+    assert_access_denied(&out);
     assert!(!target.exists(), "the sandbox wrote outside --rw");
 }
 
@@ -116,9 +126,10 @@ fn refuses_changes_to_existing_files_outside() {
         &format!("echo changed>> {}", quoted(&existing)),
     );
     assert!(!out.status.success());
-    let out = cmd_c(fx.roomwrap(), &format!("del /q {}", quoted(&existing)));
+    assert_access_denied(&out);
     // cmd's del reports access errors on stderr but can still exit 0.
-    let _ = out;
+    let out = cmd_c(fx.roomwrap(), &format!("del /q {}", quoted(&existing)));
+    assert_access_denied(&out);
     assert_eq!(fs::read_to_string(&existing).unwrap(), "outside-content");
 }
 
@@ -128,9 +139,11 @@ fn refuses_writes_in_a_read_only_carve_out() {
     let target = fx.path("work/locked/new.txt");
     let out = cmd_c(fx.roomwrap(), &format!("echo nope> {}", quoted(&target)));
     assert!(!out.status.success());
+    assert_access_denied(&out);
     assert!(!target.exists(), "the sandbox wrote inside --ro");
     let keep = fx.path("work/locked/keep.txt");
-    let _ = cmd_c(fx.roomwrap(), &format!("del /q {}", quoted(&keep)));
+    let out = cmd_c(fx.roomwrap(), &format!("del /q {}", quoted(&keep)));
+    assert_access_denied(&out);
     assert_eq!(fs::read_to_string(&keep).unwrap(), "locked");
 }
 
@@ -188,9 +201,9 @@ fn child_processes_inherit_the_confinement() {
     let target = fx.path("outside/grandchild.txt");
     let out = cmd_c(
         fx.roomwrap(),
-        &format!("cmd.exe /d /c \"echo nope> {}\"", quoted(&target)),
+        &format!("cmd.exe /d /c \"echo nope> {}\"", target.display()),
     );
-    let _ = out;
+    assert_access_denied(&out);
     assert!(!target.exists(), "a grandchild wrote outside --rw");
 }
 

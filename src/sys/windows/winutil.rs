@@ -5,8 +5,9 @@
 // LICENSES/Apache-2.0.txt and NOTICE).
 //
 // Modified by the roomwrap authors: kept the wide-string, argument quoting
-// and error formatting helpers, dropped the cmd.exe script special case and
-// the local account helpers.
+// and error formatting helpers, dropped the local account helpers, and folded
+// in the cmd.exe script rule from codex-rs/windows-sandbox-rs/src/cmd_script.rs,
+// extended to accept switches before /c and /k.
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -64,8 +65,55 @@ pub fn quote_windows_arg(arg: &str) -> String {
     quoted
 }
 
+/// Build the command line for `cmd.exe [/switches] /c SCRIPT...`.
+///
+/// cmd does not parse CRT quoting: escaping the script like a normal argument
+/// would put literal backslashes before its quotes. With /s, cmd strips
+/// exactly the outer pair of quotes and runs the rest as written.
+fn cmd_script_command_line(argv: &[String]) -> Option<String> {
+    let (program, rest) = argv.split_first()?;
+    let name = program.rsplit(['/', '\\']).next()?;
+    if !(name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd"))
+        || program.contains(['"', '\0'])
+    {
+        return None;
+    }
+    let run_at = rest
+        .iter()
+        .position(|arg| arg.eq_ignore_ascii_case("/c") || arg.eq_ignore_ascii_case("/k"))?;
+    let (switches, script) = rest.split_at(run_at);
+    let (run_switch, script) = script.split_first()?;
+    if switches.iter().any(|s| {
+        !s.starts_with('/') || s.contains([' ', '\t', '"', '\0']) || s.eq_ignore_ascii_case("/s")
+    }) {
+        return None;
+    }
+    let script = match script {
+        [] => return None,
+        [only] => only.clone(),
+        many => many
+            .iter()
+            .map(|arg| quote_windows_arg(arg))
+            .collect::<Vec<_>>()
+            .join(" "),
+    };
+    if script.contains('\0') {
+        return None;
+    }
+    let mut line = format!("\"{program}\"");
+    for switch in switches {
+        line.push(' ');
+        line.push_str(switch);
+    }
+    line.push_str(&format!(" /s {run_switch} \"{script}\""));
+    Some(line)
+}
+
 /// Build a Windows command line for CreateProcess-style APIs.
 pub fn argv_to_command_line(argv: &[String]) -> String {
+    if let Some(command_line) = cmd_script_command_line(argv) {
+        return command_line;
+    }
     argv.iter()
         .map(|arg| quote_windows_arg(arg))
         .collect::<Vec<_>>()
@@ -98,5 +146,35 @@ pub fn format_last_error(err: i32) -> String {
         s = s.trim().to_string();
         let _ = LocalFree(buf_ptr as HLOCAL);
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::argv_to_command_line;
+
+    fn line(argv: &[&str]) -> String {
+        argv_to_command_line(&argv.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn cmd_scripts_are_passed_verbatim() {
+        assert_eq!(
+            line(&["cmd.exe", "/c", r#"echo hi> "C:\a b\x.txt""#]),
+            r#""cmd.exe" /s /c "echo hi> "C:\a b\x.txt"""#
+        );
+        assert_eq!(
+            line(&["cmd", "/d", "/C", "exit 7"]),
+            r#""cmd" /d /s /C "exit 7""#
+        );
+    }
+
+    #[test]
+    fn other_programs_use_crt_quoting() {
+        assert_eq!(
+            line(&["pwsh.exe", "-Command", "Write-Output \"hi there\""]),
+            r#"pwsh.exe -Command "Write-Output \"hi there\"""#
+        );
+        assert_eq!(line(&["cmd.exe", "/s", "/c", "x"]), "cmd.exe /s /c x");
     }
 }

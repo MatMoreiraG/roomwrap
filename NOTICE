@@ -13,7 +13,7 @@ Each of them was modified; its header says how.
   src/sys/windows/acl.rs
   src/sys/windows/proc_thread_attr.rs
   src/sys/windows/token.rs
-  src/sys/windows/winutil.rs
+  src/sys/windows/winutil.rs (also derived from src/cmd_script.rs)
 
 NOTICE file of OpenAI Codex, as it applies to the files above:
 

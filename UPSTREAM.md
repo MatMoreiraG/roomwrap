@@ -25,7 +25,7 @@ local code, so it builds with no Codex crate at all.
 | `src/sys/windows/token.rs` | `src/token.rs` | Kept the write-restricted token builder; dropped the read-only and sandbox-user variants. |
 | `src/sys/windows/acl.rs` | `src/acl.rs` | Kept write grants, deny-write ACEs and revocation; dropped deny-read, owner and null-device helpers; added a single-file grant. |
 | `src/sys/windows/proc_thread_attr.rs` | `src/proc_thread_attr.rs` | Kept handle-list and job-list attributes; dropped pseudoconsole and desktop app policy. |
-| `src/sys/windows/winutil.rs` | `src/winutil.rs` | Kept wide strings, argument quoting and error text; dropped the cmd script case and account helpers. |
+| `src/sys/windows/winutil.rs` | `src/winutil.rs`, `src/cmd_script.rs` | Kept wide strings, argument quoting and error text; extended the `cmd /c SCRIPT` rule to accept switches before `/c`; dropped the account helpers. |
 
 Everything else (the policy model, capability SID derivation, private temp
 directory, process spawning and the CLI) is roomwrap's own code under MPL-2.0.
@@ -40,6 +40,6 @@ directory, process spawning and the CLI) is roomwrap's own code under MPL-2.0.
 ## Updating
 
 1. Diff the files above against the new upstream commit:
-   `git diff 03236f1..<new> -- codex-rs/windows-sandbox-rs/src/{token,acl,proc_thread_attr,winutil}.rs`
+   `git diff 03236f1..<new> -- codex-rs/windows-sandbox-rs/src/{token,acl,proc_thread_attr,winutil,cmd_script}.rs`
 2. Port the fixes that matter (security fixes first).
 3. Update the commit in this file, in `NOTICE` and in each derived file's header.
