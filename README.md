@@ -117,9 +117,15 @@ On other platforms the crate compiles but `run` returns `Error::Unsupported`.
   The container holds only this run's capabilities, so entries left by runs
   with other rules have no effect on it. They stay on disk so the next run
   starts fast; `--revoke` removes them.
-- Windows ignores deny entries for capabilities, so `--tmpfs` paths and
-  `--ro-bind` paths inside a `--bind` also get a deny entry for the run's
-  own container, removed when the run ends.
+- Windows ignores deny entries in the container check. So for the run, a
+  `--tmpfs` path, or an `--ro-bind` path inside a `--bind`, stops inheriting
+  the entries for this run's capabilities: its inherited entries are copied
+  in as its own, minus those, and inheritance is cut. When the run ends it
+  gets back the entries it had and inherits again.
+- The container runs at low integrity, and Windows treats an unlabeled file
+  as medium, which stops the container from deleting files even where the
+  entries allow it. So `--bind` paths get the low integrity label for the run,
+  taken off again when it ends.
 - No network capability means no network.
 - A **job object** kills the whole process tree when the command exits.
 
@@ -143,8 +149,13 @@ Some low-level helpers come from OpenAI Codex's Windows sandbox; see
 - **Programs outside Windows' own folders need a bind.** Tools installed under
   your profile (for example `%USERPROFILE%\.cargo\bin`) only run when bound
   with `--ro-bind`.
-- If roomwrap is killed during a run, the run's deny entries and container
-  stay behind. They match no future run.
+- **One run at a time per hidden or read-only carve-out.** The cut-off
+  inheritance and the low label are undone when a run ends, so two runs at
+  once that hide or bind the same paths can undo each other's changes early.
+- If roomwrap is killed during a run, the container stays behind (it matches
+  no future run), and so may the cut-off inheritance of a hidden or read-only
+  path and the low label of a bind. `icacls PATH /inheritance:e` and
+  `icacls PATH /setintegritylevel M` put those back.
 
 ## Building
 

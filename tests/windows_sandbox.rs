@@ -344,29 +344,41 @@ fn diagnostics() {
         let out = Command::new("icacls").args(args).output().unwrap();
         show(&format!("host: icacls {args:?}"), &out);
     };
-    for name in ["notes2.txt", "notes3.txt"] {
-        fs::write(fx.path(&format!("work/{name}")), "old").unwrap();
+    for name in ["f1", "f2", "f3", "f4"] {
+        fs::write(fx.path(&format!("work/{name}.txt")), "old").unwrap();
     }
-    for script in [
-        "echo e1> e1.txt & del /q e1.txt",
-        "echo x> notes2.txt",
-        "ren notes3.txt n3.txt",
-        "dir secret",
-        "ren locked lk",
-        "del /q locked\\keep.txt",
+    fs::create_dir_all(fx.path("work/d1")).unwrap();
+    for (dir, grant) in [
+        ("outside/aapf", "*S-1-15-2-1:(OI)(CI)F"),
+        ("outside/aapm", "*S-1-15-2-1:(OI)(CI)M"),
     ] {
-        let _ = cmd_c(fx.roomwrap(), script);
+        fs::create_dir_all(fx.path(dir)).unwrap();
+        fs::write(fx.path(&format!("{dir}/f.txt")), "old").unwrap();
+        host(&[fx.path(dir).to_str().unwrap(), "/grant", grant]);
     }
-    for rel in ["work/e1.txt", "work/notes3.txt", "work/locked/keep.txt"] {
+    let aapf = fx.path("outside/aapf/f.txt");
+    let aapm = fx.path("outside/aapm/f.txt");
+    for script in [
+        "del /q f1.txt".to_string(),
+        "powershell -NoProfile -Command \"Remove-Item f2.txt\"".to_string(),
+        "powershell -NoProfile -Command \"[IO.File]::Delete('f3.txt')\"".to_string(),
+        "rmdir d1".to_string(),
+        "move f4.txt \"%TEMP%\\f4.txt\"".to_string(),
+        format!("del /q \"{}\"", aapf.display()),
+        format!("del /q \"{}\"", aapm.display()),
+    ] {
+        let _ = cmd_c(fx.roomwrap(), &script);
+    }
+    for rel in [
+        "work/f1.txt",
+        "work/f2.txt",
+        "work/f3.txt",
+        "work/d1",
+        "work/f4.txt",
+        "outside/aapf/f.txt",
+        "outside/aapm/f.txt",
+    ] {
         eprintln!("exists {rel}: {}", fx.path(rel).exists());
-    }
-    eprintln!(
-        "notes2: {:?}",
-        fs::read_to_string(fx.path("work/notes2.txt"))
-    );
-    let _ = cmd_c(fx.roomwrap(), "whoami /groups & icacls . & icacls secret");
-    for rel in ["work", "work/secret", "work/locked", "work/notes.txt"] {
-        host(&[fx.path(rel).to_str().unwrap()]);
     }
 }
 
