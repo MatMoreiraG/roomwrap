@@ -452,31 +452,68 @@ fn passes_the_exit_code_through() {
     assert_eq!(out.status.code(), Some(7));
 }
 
+/// Runs with the network on may reuse a container name (see `loopback`), so
+/// the check is that TEMP starts empty and is gone after the run, not that
+/// its path differs. Runs at the same time get different names.
 #[test]
 fn gives_each_run_its_own_temp_dir() {
     let fx = Fixture::new("temp");
-    let script = "echo tmp> \"%TEMP%\\probe.txt\" && type \"%TEMP%\\probe.txt\" && echo [%TEMP%]";
-    let first = cmd_c(fx.roomwrap(), script);
-    let second = cmd_c(fx.roomwrap(), script);
+    let write = "echo tmp> \"%TEMP%\\probe.txt\" && type \"%TEMP%\\probe.txt\" && echo [%TEMP%]";
+    let check =
+        "(if exist \"%TEMP%\\probe.txt\" (echo leftover) else (echo clean)) && echo [%TEMP%]";
     let temp_of = |out: &Output| {
         assert!(out.status.success());
         let text = stdout(out);
-        assert!(text.contains("tmp"));
         let start = text.find('[').unwrap() + 1;
         let end = text.find(']').unwrap();
         PathBuf::from(&text[start..end])
     };
-    let (a, b) = (temp_of(&first), temp_of(&second));
-    assert_ne!(a, b, "two runs shared a temp dir");
-    assert!(
-        a.to_string_lossy().contains("rw.rwt-temp."),
-        "{}",
-        a.display()
+    for net in [false, true] {
+        let with = |script: &str| {
+            let mut rw = fx.roomwrap();
+            if !net {
+                rw.arg("--unshare-net");
+            }
+            cmd_c(rw, script)
+        };
+        let first = with(write);
+        assert!(stdout(&first).contains("tmp"));
+        let a = temp_of(&first);
+        assert!(
+            a.to_string_lossy().contains("\\Packages\\rw."),
+            "{}",
+            a.display()
+        );
+        assert!(
+            !a.exists(),
+            "the temp dir outlived its run: {}",
+            a.display()
+        );
+        let second = with(check);
+        assert!(
+            stdout(&second).contains("clean"),
+            "a run saw the last run's temp file"
+        );
+    }
+
+    // Two runs at once never share one.
+    let script = "Write-Output \"[$env:TEMP]\"; Start-Sleep -Seconds 3";
+    let spawn = || {
+        let mut rw = fx.roomwrap();
+        rw.args(["--", "powershell.exe", "-NoProfile", "-Command", script]);
+        rw.stdout(std::process::Stdio::piped()).spawn().unwrap()
+    };
+    let (one, two) = (spawn(), spawn());
+    let (one, two) = (
+        one.wait_with_output().unwrap(),
+        two.wait_with_output().unwrap(),
     );
-    assert!(
-        !a.exists(),
-        "the temp dir outlived its run: {}",
-        a.display()
+    show("first at once", &one);
+    show("second at once", &two);
+    assert_ne!(
+        temp_of(&one),
+        temp_of(&two),
+        "two runs at once shared a temp dir"
     );
 }
 
