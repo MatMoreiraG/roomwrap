@@ -178,11 +178,11 @@ On Windows:
   and a path
   with no DACL at all, which anyone may open, is refused. Runs at the same
   time share the cut: the first saves the path's own entries, whole, under
-  `%LOCALAPPDATA%\roomwrap\carves` before changing anything, and the last
+  `AppData\Local\roomwrap\carves` in the user's profile folder before changing anything, and the last
   one to end puts them back, on the same file only and keeping entries
   others added meanwhile. Windows gives roomwrap that folder for the user,
   whatever the environment says, so every run of the user shares it. A run
-  whose rules reach `%LOCALAPPDATA%\roomwrap` hides that folder from the
+  whose rules reach `AppData\Local\roomwrap` hides that folder from the
   command, and a rule inside it, or on a network path, is refused.
 - No network capability means no network. With the network on, the container
   takes one of 16 fixed names (`rw.loopback.0` to `rw.loopback.15`), held by

@@ -26,8 +26,6 @@ pub(crate) use macos::disallow_loopback;
 pub(crate) use macos::revoke;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::run;
-#[cfg(target_os = "macos")]
-pub(crate) use macos::{REAPER_FLAG, reaper};
 
 #[cfg(not(any(windows, target_os = "macos")))]
 mod unsupported {

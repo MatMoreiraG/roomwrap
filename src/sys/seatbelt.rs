@@ -145,8 +145,6 @@ impl RunMark {
 /// What a run adds to the profile besides the user's rules.
 #[derive(Debug)]
 pub(crate) struct Extra {
-    /// roomwrap itself, which starts the command inside the sandbox.
-    pub(crate) helper: PathBuf,
     /// Whether `/dev/tty` may be opened: only when the controlling terminal
     /// is the one the command's input is on.
     pub(crate) dev_tty: bool,
@@ -349,12 +347,6 @@ pub(crate) fn profile(
     if extra.dev_tty {
         text.push_str("(allow file-read* file-write* file-ioctl (literal \"/dev/tty\"))\n");
     }
-    // After the user's rules, so no hide takes it away: roomwrap itself,
-    // which runs first inside the sandbox.
-    let helper = param("HELPER", &extra.helper);
-    text.push_str(&format!(
-        "(allow file-read* file-map-executable process-exec (literal {helper}))\n"
-    ));
     // Last of all, so no rule changes them: the marks that tell this run's
     // processes from every other process (see `RunMark`).
     let yes: Vec<String> = mark
@@ -436,28 +428,21 @@ mod tests {
             .iter()
             .position(|l| l.starts_with("(deny file-read*") && l.contains(&hidden))
             .unwrap();
-        // The run's marks and roomwrap itself come after it, and name no
-        // path of the user's.
+        // The run's marks come after it, and name no path of the user's.
         let last_allow = lines
             .iter()
-            .rposition(|l| {
-                l.starts_with("(allow") && !l.contains("MARK_") && !l.contains("HELPER_")
-            })
+            .rposition(|l| l.starts_with("(allow") && !l.contains("MARK_"))
             .unwrap();
         assert!(deny > last_allow, "{}", p.text);
     }
 
     fn test_extra() -> Extra {
-        Extra {
-            helper: PathBuf::from("/opt/roomwrap/bin/roomwrap"),
-            dev_tty: false,
-        }
+        Extra { dev_tty: false }
     }
 
     #[test]
     fn signals_stay_inside_the_sandbox() {
-        // The reaper's kill(-1) relies on this: no rule may let the run
-        // signal a process outside it.
+        // No rule may let the run signal a process outside the sandbox.
         let p = profile(
             &rules(&[("/", Access::ReadWrite)]),
             &[],
@@ -465,10 +450,7 @@ mod tests {
             Desktop::Shared,
             &[],
             &test_mark(),
-            &Extra {
-                helper: PathBuf::from("/x"),
-                dev_tty: true,
-            },
+            &Extra { dev_tty: true },
         );
         let signals: Vec<&str> = p.text.lines().filter(|l| l.contains("signal")).collect();
         assert_eq!(
@@ -585,11 +567,7 @@ mod tests {
             &test_mark(),
             &test_extra(),
         );
-        let last = p
-            .text
-            .lines()
-            .rfind(|l| !l.contains("MARK_") && !l.contains("HELPER_"))
-            .unwrap();
+        let last = p.text.lines().rfind(|l| !l.contains("MARK_")).unwrap();
         assert!(last.starts_with("(deny file-write* (literal"), "{last}");
     }
 

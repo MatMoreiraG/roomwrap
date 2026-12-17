@@ -68,6 +68,105 @@ fn terminals() -> Vec<(PathBuf, bool)> {
     ttys
 }
 
+/// With a session of its own, the command gets pipes in place of the
+/// terminals roomwrap's standard input, output and error are on, and
+/// roomwrap copies between them while the run lasts. A process the run
+/// leaves behind then holds only pipes roomwrap has closed, never the
+/// user's terminal, whose keys it could read after the run.
+struct Relays {
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+/// Wait up to 50 ms for `fd` to be readable.
+fn readable(fd: libc::c_int) -> bool {
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one pollfd of ours.
+    unsafe { libc::poll(&mut poll, 1, 50) > 0 }
+}
+
+/// Copy what `from` has now into `to`; false at the end or on an error.
+fn copy_once(from: libc::c_int, to: libc::c_int) -> bool {
+    let mut buf = [0u8; 16384];
+    // SAFETY: reading into and writing from our own buffer.
+    unsafe {
+        let n = libc::read(from, buf.as_mut_ptr().cast(), buf.len());
+        if n <= 0 {
+            return false;
+        }
+        let mut sent = 0;
+        while sent < n as usize {
+            let m = libc::write(to, buf[sent..].as_ptr().cast(), n as usize - sent);
+            if m <= 0 {
+                return false;
+            }
+            sent += m as usize;
+        }
+    }
+    true
+}
+
+impl Relays {
+    fn new() -> Self {
+        Self {
+            done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            threads: Vec::new(),
+        }
+    }
+
+    /// For standard input on a terminal: the pipe the command reads.
+    fn input(&mut self) -> io::Result<std::io::PipeReader> {
+        use std::os::fd::AsRawFd;
+        let (reader, writer) = std::io::pipe()?;
+        let done = self.done.clone();
+        self.threads.push(std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                if readable(libc::STDIN_FILENO)
+                    && !done.load(Ordering::SeqCst)
+                    && !copy_once(libc::STDIN_FILENO, writer.as_raw_fd())
+                {
+                    break;
+                }
+            }
+        }));
+        Ok(reader)
+    }
+
+    /// For standard output or error on a terminal: the pipe the command
+    /// writes.
+    fn output(&mut self, fd: libc::c_int) -> io::Result<std::io::PipeWriter> {
+        use std::os::fd::AsRawFd;
+        let (reader, writer) = std::io::pipe()?;
+        let done = self.done.clone();
+        self.threads.push(std::thread::spawn(move || {
+            loop {
+                let ready = readable(reader.as_raw_fd());
+                if ready && copy_once(reader.as_raw_fd(), fd) {
+                    continue;
+                }
+                // Once the run is over, what is left in the pipe and then
+                // nothing more: a leftover's writes go nowhere.
+                if ready || done.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+        }));
+        Ok(writer)
+    }
+
+    /// Stop copying, once every process of the run is gone.
+    fn finish(self) {
+        self.done.store(true, Ordering::SeqCst);
+        for thread in self.threads {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Whether roomwrap's controlling terminal, the one `/dev/tty` opens, is
 /// the terminal its standard input is on.
 fn controls_input() -> bool {
@@ -121,141 +220,6 @@ unsafe extern "C" {
 const SANDBOX_FILTER_NONE: libc::c_int = 0;
 const SANDBOX_FILTER_PATH: libc::c_int = 1;
 const SANDBOX_CHECK_NO_REPORT: libc::c_int = 0x4000_0000;
-
-/// The flag that makes roomwrap the run's first process inside the
-/// sandbox: it starts the command, waits for it, then kills whatever the
-/// command left running (see `reaper`).
-pub(crate) const REAPER_FLAG: &str = "--internal-reaper";
-
-static COMMAND: AtomicI32 = AtomicI32::new(0);
-
-extern "C" fn pass_on(signal: libc::c_int) {
-    let pid = COMMAND.load(Ordering::SeqCst);
-    if pid > 0 {
-        // SAFETY: kill is async-signal-safe.
-        unsafe { libc::kill(pid, signal) };
-    }
-}
-
-/// roomwrap's own process inside the sandbox, `REAPER_FLAG PROGRAM ARGS`.
-/// It runs PROGRAM and, once it ends, sends SIGKILL to every process it may
-/// signal, which the profile limits to its own sandbox: every process of
-/// the run, wherever it went, however fast it forks. The kernel walks the
-/// processes at once, so a chain of processes that each fork and exit can't
-/// stay ahead of it as it can of a sweep from outside.
-pub(crate) fn reaper(args: &[OsString]) -> ! {
-    let fail = |message: &str| -> ! {
-        eprintln!("roomwrap: {message}");
-        std::process::exit(125)
-    };
-    // Only inside a sandbox that keeps signals in: outside one, kill(-1)
-    // would reach every process of the user. roomwrap, its parent, is
-    // outside the sandbox, so this run's profile must refuse to signal it.
-    // SAFETY: plain queries.
-    let contained = unsafe {
-        sandbox_check(libc::getpid(), std::ptr::null(), SANDBOX_FILTER_NONE) > 0
-            && libc::kill(libc::getppid(), 0) != 0
-            && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    };
-    if !contained {
-        fail(&format!("{REAPER_FLAG} is for roomwrap's own use"));
-    }
-    let Ok(argv) = args
-        .iter()
-        .map(|a| CString::new(a.as_bytes()))
-        .collect::<Result<Vec<CString>, _>>()
-    else {
-        fail("an argument holds a NUL byte");
-    };
-    if argv.is_empty() {
-        fail("no command");
-    }
-    let mut ptrs: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
-    ptrs.push(std::ptr::null());
-    // SAFETY: roomwrap is single-threaded here; the child only execs or
-    // writes and exits.
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        fail(&format!("fork: {}", io::Error::last_os_error()));
-    }
-    if pid == 0 {
-        // SAFETY: valid, NUL-terminated argv; on failure, report and exit.
-        unsafe {
-            libc::execv(ptrs[0], ptrs.as_ptr());
-            let errno = *libc::__error();
-            let message = format!(
-                "roomwrap: {}: {}\n",
-                args[0].to_string_lossy(),
-                io::Error::from_raw_os_error(errno)
-            );
-            libc::write(2, message.as_ptr().cast(), message.len());
-            libc::_exit(if errno == libc::ENOENT { 127 } else { 126 });
-        }
-    }
-    COMMAND.store(pid, Ordering::SeqCst);
-    // Ctrl-C and Ctrl-\ reach the command in its process group already;
-    // a stop asked of roomwrap alone is passed on.
-    // SAFETY: setting handlers in a single-threaded process.
-    unsafe {
-        libc::signal(libc::SIGINT, libc::SIG_IGN);
-        libc::signal(libc::SIGQUIT, libc::SIG_IGN);
-        for signal in [libc::SIGTERM, libc::SIGHUP] {
-            libc::signal(
-                signal,
-                pass_on as extern "C" fn(libc::c_int) as libc::sighandler_t,
-            );
-        }
-    }
-    let mut status: libc::c_int = 0;
-    loop {
-        // SAFETY: waiting for our own child.
-        let r = unsafe { libc::waitpid(pid, &mut status, 0) };
-        if r == pid {
-            break;
-        }
-        if r < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            status = 125 << 8;
-            break;
-        }
-    }
-    COMMAND.store(0, Ordering::SeqCst);
-    reap();
-    // SAFETY: plain status macros and signal calls.
-    unsafe {
-        if libc::WIFSIGNALED(status) {
-            let signal = libc::WTERMSIG(status);
-            libc::signal(signal, libc::SIG_DFL);
-            let mut set: libc::sigset_t = 0;
-            libc::sigemptyset(&mut set);
-            libc::sigaddset(&mut set, signal);
-            libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-            libc::raise(signal);
-            libc::_exit(128 + signal);
-        }
-        libc::_exit(libc::WEXITSTATUS(status));
-    }
-}
-
-/// SIGKILL to every process this one may signal, again and again, until
-/// three tries in a row find none.
-fn reap() {
-    let mut none = 0;
-    for _ in 0..1_000_000 {
-        // SAFETY: kill(-1) spares the caller; the profile limits it to the
-        // run's own processes, as `reaper` checked.
-        let sent = unsafe { libc::kill(-1, libc::SIGKILL) } == 0;
-        // SAFETY: reaping our own children, if any are left.
-        while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
-        if sent {
-            none = 0;
-        } else {
-            none += 1;
-            if none == 3 {
-                return;
-            }
-        }
-    }
-}
 
 /// Whether `pid` runs under this run's profile (see `seatbelt::RunMark`).
 fn in_run(pid: libc::pid_t, mark: &[(CString, bool)]) -> bool {
@@ -815,19 +779,15 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
     // the user's terminal for its input: then that terminal must be the
     // one /dev/tty opens, or /dev/tty would reach another terminal.
     let own_group = policy.new_session || !input_tty || !controls_input();
-    let helper = std::env::current_exe()
-        .and_then(|exe| real_path(&exe))
-        .map_err(|e| Error::Setup(format!("roomwrap's own path: {e}")))?;
-    let helper = utf8(helper.clone(), &helper)?;
     let profile = seatbelt::profile(
         &rules,
         &locked,
         policy.network,
         policy.desktop,
-        &terminals(),
+        // With a session of its own, the command gets no terminal at all.
+        &if own_group { Vec::new() } else { terminals() },
         &mark,
         &seatbelt::Extra {
-            helper: helper.clone(),
             dev_tty: !own_group,
         },
     );
@@ -862,18 +822,32 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
     }
     child
         .arg("--")
-        .arg(&helper)
-        .arg(REAPER_FLAG)
         .arg(&program)
         .args(&command.argv[1..])
         .env_clear()
         .envs(env)
         .current_dir(&cwd);
-    if let Some(out) = write_only(libc::STDOUT_FILENO)? {
-        child.stdout(out);
-    }
-    if let Some(err) = write_only(libc::STDERR_FILENO)? {
-        child.stderr(err);
+    let mut relays = Relays::new();
+    if own_group {
+        let setup = |e: io::Error| Error::Setup(format!("relaying the terminal: {e}"));
+        // SAFETY: isatty has no preconditions.
+        let tty = |fd| unsafe { libc::isatty(fd) } == 1;
+        if tty(libc::STDIN_FILENO) {
+            child.stdin(relays.input().map_err(setup)?);
+        }
+        if tty(libc::STDOUT_FILENO) {
+            child.stdout(relays.output(libc::STDOUT_FILENO).map_err(setup)?);
+        }
+        if tty(libc::STDERR_FILENO) {
+            child.stderr(relays.output(libc::STDERR_FILENO).map_err(setup)?);
+        }
+    } else {
+        if let Some(out) = write_only(libc::STDOUT_FILENO)? {
+            child.stdout(out);
+        }
+        if let Some(err) = write_only(libc::STDERR_FILENO)? {
+            child.stderr(err);
+        }
     }
     // SAFETY: the closure runs in the forked child before exec and only
     // makes system calls, into memory made before the fork.
@@ -891,9 +865,16 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
         });
     }
 
-    let mut process = child
-        .spawn()
-        .map_err(|e| Error::Spawn(format!("{SANDBOX_EXEC}: {e}")))?;
+    let spawned = child.spawn();
+    // The command's ends of the relays, closed here.
+    drop(child);
+    let mut process = match spawned {
+        Ok(process) => process,
+        Err(e) => {
+            relays.finish();
+            return Err(Error::Spawn(format!("{SANDBOX_EXEC}: {e}")));
+        }
+    };
     let pid = process.id() as i32;
     let target = if own_group { -pid } else { pid };
     let registered = Registered::new(target);
@@ -903,6 +884,8 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
         Err(e) => {
             kill_target(target, libc::SIGKILL);
             let _ = process.wait();
+            kill_leftovers(&mark);
+            relays.finish();
             return Err(Error::Setup(format!("watching roomwrap's parent: {e}")));
         }
     };
@@ -916,6 +899,7 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
     // And whatever left the group, or the session: nothing of the run
     // outlives it.
     kill_leftovers(&mark);
+    relays.finish();
     drop(watch);
     drop(registered);
     drop(temp);

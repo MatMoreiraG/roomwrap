@@ -105,6 +105,11 @@ fn resolve_rules(policy: &Policy) -> Result<(Vec<(PathBuf, Access)>, Pins), Erro
     // run put a cut back early, and even a read handle could hold the lock
     // every run takes. Hide it under any rule that reaches it.
     let state = state_dir();
+    if state == Path::new(NO_STATE) {
+        return Err(Error::Setup(
+            "Windows did not give the user's profile folder, where roomwrap keeps its state".into(),
+        ));
+    }
     if out
         .iter()
         .any(|(root, access)| *access != Access::Hidden && state_under(root, &state))
@@ -147,19 +152,22 @@ fn refuse_unreachable(given: &Path, canonical: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Where roomwrap keeps state shared between runs of this user: the user's
-/// local app data folder, asked of Windows rather than read from the
-/// environment, so every run of the user finds the same one.
+/// Where roomwrap keeps state shared between runs of this user: under the
+/// profile folder Windows has for the account, found by the process's token
+/// rather than the environment, so every run of the user finds the same one
+/// whatever variables its caller set. If Windows can't say, a path nothing
+/// can be made in, so every run fails rather than keeping state apart.
 pub(crate) fn state_dir() -> PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        winutil::local_app_data()
-            .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
-            .unwrap_or_else(std::env::temp_dir)
-            .join("roomwrap")
+    DIR.get_or_init(|| match winutil::profile_dir() {
+        Some(profile) => profile.join("AppData").join("Local").join("roomwrap"),
+        None => PathBuf::from(NO_STATE),
     })
     .clone()
 }
+
+/// `state_dir` when Windows can't give the user's profile folder.
+const NO_STATE: &str = r"\\?\roomwrap-state-unavailable";
 
 /// `path` in its spelling on disk; for a path not there yet, its parent's
 /// spelling and its name.

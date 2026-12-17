@@ -1418,28 +1418,3 @@ fn a_nested_sandbox_exec_does_not_widen_the_run() {
         "a nested sandbox-exec widened what the command can read"
     );
 }
-
-/// ATTACK: kill roomwrap's own process inside the sandbox first, so no
-/// kill(-1) comes from inside, then outrun the sweep from outside.
-#[test]
-fn a_leftover_that_kills_the_reaper_and_keeps_forking_is_still_killed() {
-    let fx = Fixture::new("rt4-kill-reaper");
-    let marker = fx.path("work/rt4-reaper-killed.txt");
-    let perl = format!(
-        "kill 9, getppid(); {}",
-        rt4_forking_child(
-            "open(my $f, '>>', $m) or POSIX::_exit(1); print $f \"rt4-survived\\n\"; close $f;",
-        )
-    );
-    let mut rw = in_work(&fx, &[]);
-    rw.arg("--new-session")
-        .args(["--", "/usr/bin/perl", "-e", &perl])
-        .arg(&marker)
-        .stdin(std::process::Stdio::null());
-    let out = rw.output().expect("run roomwrap");
-    show("leftover that killed the reaper", &out);
-    assert!(
-        !rt4_wait_for(&marker, 13),
-        "a leftover that killed the reaper and kept forking outlived the run"
-    );
-}

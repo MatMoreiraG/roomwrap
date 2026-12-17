@@ -14,7 +14,7 @@
 //!
 //! Runs at the same time can cut out the same path, so the cut is shared.
 //! The first run saves the path's explicit ACEs under
-//! `%LOCALAPPDATA%\roomwrap\carves`, and every hold on the cut leaves a file
+//! `AppData\Local\roomwrap\carves` in the user's profile folder, and every hold on the cut leaves a file
 //! there named after its process and a number unique in that process, so two
 //! runs in one process never share a name. A later run removes its own
 //! capabilities from the already protected DACL. Only the last hold to let go

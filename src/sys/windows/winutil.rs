@@ -153,30 +153,34 @@ pub fn format_last_error(err: i32) -> String {
     }
 }
 
-/// The user's local app data folder, as Windows has it for this user,
-/// whatever the environment says.
-pub fn local_app_data() -> Option<std::path::PathBuf> {
+/// The user's profile folder, as Windows has it for the account roomwrap
+/// runs as: looked up by the process's token, never read from the
+/// environment, which the caller sets as it likes.
+pub fn profile_dir() -> Option<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData;
-    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+    use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
 
-    let mut path: windows_sys::core::PWSTR = std::ptr::null_mut();
-    // SAFETY: Windows writes a string it allocated, freed below.
-    let hr =
-        unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, std::ptr::null_mut(), &mut path) };
-    if path.is_null() {
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: our own process's token, closed below.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return None;
     }
-    let out = (hr >= 0).then(|| {
-        // SAFETY: a NUL-terminated wide string from Windows.
-        let len = (0..).take_while(|&i| unsafe { *path.add(i) } != 0).count();
-        let wide = unsafe { std::slice::from_raw_parts(path, len) };
-        std::path::PathBuf::from(std::ffi::OsString::from_wide(wide))
-    });
-    // SAFETY: the string SHGetKnownFolderPath allocated.
-    unsafe { CoTaskMemFree(path as *const _) };
-    out
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: Windows writes at most `len` wide characters, NUL included.
+    let ok = unsafe { GetUserProfileDirectoryW(token, buf.as_mut_ptr(), &mut len) } != 0;
+    // SAFETY: the token opened above.
+    unsafe { CloseHandle(token) };
+    if !ok {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    (end > 0).then(|| std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..end])))
 }
 
 #[cfg(test)]

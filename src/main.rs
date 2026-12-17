@@ -313,8 +313,6 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
 }
 
 fn main() -> ExitCode {
-    #[cfg(target_os = "macos")]
-    roomwrap::reaper_if_asked(&std::env::args_os().skip(1).collect::<Vec<_>>());
     let action = match parse(std::env::args().skip(1).collect()) {
         Ok((action, warnings)) => {
             for warning in warnings {
