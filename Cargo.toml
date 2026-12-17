@@ -2,7 +2,7 @@
 name = "roomwrap"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "MPL-2.0 AND Apache-2.0"
 description = "bubblewrap for Windows and macOS: run a command in a sandbox with only the files and network you give it"
 repository = "https://github.com/matmoreirag/roomwrap"
