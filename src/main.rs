@@ -150,7 +150,32 @@ fn lexical_key(path: &str) -> String {
     while key.len() > 1 && key.ends_with('/') && !key.ends_with(":/") {
         key.pop();
     }
-    key.to_lowercase()
+    // Windows names are mostly case-insensitive; elsewhere a volume can be
+    // case-sensitive, so spellings must match exactly, or name one file.
+    if cfg!(windows) {
+        key.to_lowercase()
+    } else {
+        key
+    }
+}
+
+/// Whether two paths name the same file: the same volume and file number,
+/// where there is one.
+#[cfg(unix)]
+fn same_file(a: &str, b: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_file(a: &str, b: &str) -> bool {
+    matches!(
+        (dunce::canonicalize(a), dunce::canonicalize(b)),
+        (Ok(a), Ok(b)) if a == b
+    )
 }
 
 /// bubblewrap mounts SRC at DEST. Windows and macOS have no mount namespace here, so the
@@ -159,9 +184,7 @@ fn same_path(flag: &str, src: &str, dest: &str) -> Result<(), String> {
     if lexical_key(src) == lexical_key(dest) {
         return Ok(());
     }
-    if let (Ok(a), Ok(b)) = (dunce::canonicalize(src), dunce::canonicalize(dest))
-        && a == b
-    {
+    if same_file(src, dest) {
         return Ok(());
     }
     Err(format!(
@@ -356,11 +379,17 @@ mod tests {
     }
 
     #[test]
+    fn source_and_destination_compare_by_case_only_on_windows() {
+        let parsed = parse(args(&["--bind", "/no/Such", "/no/such", "true"]));
+        assert_eq!(parsed.is_ok(), cfg!(windows));
+    }
+
+    #[test]
     fn parses_bwrap_rules_and_command() {
         let parsed = action(&[
             "--bind",
             r"C:\repo",
-            r"C:\Repo\",
+            r"C:\repo\",
             "--ro-bind",
             r"C:\repo\.git",
             "C:/repo/.git",

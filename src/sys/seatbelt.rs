@@ -226,6 +226,54 @@ pub(crate) fn profile(
     if network == Network::Allow {
         text.push_str(NETWORK);
     }
+    // A hidden path stays hidden even where the fixed part allows a path in
+    // it, a device or the root folder: these denies come after every allow.
+    // Only the deeper rules inside it, and the lookups on the way to them,
+    // are left out.
+    for (path, access) in rules {
+        if *access != Access::Hidden {
+            continue;
+        }
+        let deeper: Vec<&Path> = rules
+            .iter()
+            .filter(|(inner, a)| *a != Access::Hidden && under(path, inner))
+            .map(|(inner, _)| inner.as_path())
+            .collect();
+        let mut except: Vec<String> = Vec::new();
+        for inner in &deeper {
+            except.push(format!("(require-not (subpath {}))", param("SHOWN", inner)));
+        }
+        let mut on_the_way: Vec<&Path> = Vec::new();
+        for inner in &deeper {
+            for dir in inner.ancestors().skip(1) {
+                if dir.starts_with(path) && !on_the_way.contains(&dir) {
+                    on_the_way.push(dir);
+                }
+            }
+        }
+        let root = param("HIDDEN", path);
+        let look_ups: Vec<String> = on_the_way
+            .into_iter()
+            .map(|dir| format!("(literal {})", param("SHOWN", dir)))
+            .collect();
+        except.extend(look_ups.iter().map(|l| format!("(require-not {l})")));
+        let filter = if except.is_empty() {
+            format!("(subpath {root})")
+        } else {
+            format!("(require-all (subpath {root}) {})", except.join(" "))
+        };
+        text.push_str(&format!(
+            "(deny file-read* file-write* file-ioctl file-map-executable process-exec {filter})\n"
+        ));
+        // The folders on the way may still be looked up, nothing more.
+        if !look_ups.is_empty() {
+            text.push_str(&format!(
+                "(deny file-read-data file-read-xattr file-write* file-ioctl \
+                 file-map-executable process-exec {})\n",
+                look_ups.join(" ")
+            ));
+        }
+    }
     // Last, so it wins over the allows above.
     if !locked.is_empty() {
         let literals: Vec<String> = locked
@@ -281,11 +329,25 @@ mod tests {
             .find(|l| l.starts_with("(allow file-read* file-map-executable"))
             .expect("a read-only rule");
         assert!(!ro.contains("require-not"), "{ro}");
-        // The hidden path gets no allow of its own.
+        // The hidden path gets no allow of its own, and a deny after every
+        // allow.
         let secret = param_of(&p, "/w/secret");
         let mentions: Vec<&str> = p.text.lines().filter(|l| l.contains(&secret)).collect();
         assert_eq!(mentions.len(), 1, "{mentions:?}");
         assert!(mentions[0].contains(&format!("(require-not (subpath (param \"{secret}\")))")));
+        let hidden = p
+            .params
+            .iter()
+            .find(|(k, v)| k.starts_with("HIDDEN_") && v == "/w/secret")
+            .map(|(k, _)| k.clone())
+            .expect("a deny for the hidden path");
+        let lines: Vec<&str> = p.text.lines().collect();
+        let deny = lines
+            .iter()
+            .position(|l| l.starts_with("(deny file-read*") && l.contains(&hidden))
+            .unwrap();
+        let last_allow = lines.iter().rposition(|l| l.starts_with("(allow")).unwrap();
+        assert!(deny > last_allow, "{}", p.text);
     }
 
     #[test]
@@ -310,6 +372,41 @@ mod tests {
         let p = profile(&r, &locks, Network::Deny, Desktop::Private);
         let last = p.text.lines().last().unwrap();
         assert!(last.starts_with("(deny file-write* (literal"), "{last}");
+    }
+
+    #[test]
+    fn a_hide_spares_only_the_deeper_rules_and_the_way_to_them() {
+        let p = profile(
+            &rules(&[
+                ("/w", Access::ReadWrite),
+                ("/w/h", Access::Hidden),
+                ("/w/h/a/shown", Access::ReadOnly),
+            ]),
+            &[],
+            Network::Deny,
+            Desktop::Private,
+        );
+        let deny = p
+            .text
+            .lines()
+            .find(|l| l.starts_with("(deny file-read* file-write*"))
+            .expect("a deny for the hidden path");
+        let shown: Vec<&str> = p
+            .params
+            .iter()
+            .filter(|(k, _)| k.starts_with("SHOWN_"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert!(shown.contains(&"/w/h/a/shown"), "{shown:?}");
+        assert!(shown.contains(&"/w/h/a"), "{shown:?}");
+        assert!(shown.contains(&"/w/h"), "{shown:?}");
+        assert!(!shown.contains(&"/w"), "{shown:?}");
+        assert_eq!(deny.matches("require-not").count(), 3, "{deny}");
+        assert!(
+            p.text
+                .lines()
+                .any(|l| l.starts_with("(deny file-read-data file-read-xattr"))
+        );
     }
 
     #[test]

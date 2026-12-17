@@ -5,8 +5,8 @@
 //! Seatbelt backend for macOS.
 //!
 //! The command starts under a Seatbelt profile made for the run (see
-//! `seatbelt`), applied in the child between fork and exec, the way
-//! `sandbox-exec -p` does. Like a fresh bubblewrap sandbox it can read only
+//! `seatbelt`), through `/usr/bin/sandbox-exec -p`, so the sandbox library
+//! runs in a fresh process and never between fork and exec. Like a fresh bubblewrap sandbox it can read only
 //! macOS' own folders and what the rules give it. Every run gets its own
 //! temp folder, deleted after the run, in TMPDIR, TMP and TEMP.
 //!
@@ -18,7 +18,6 @@
 
 use std::ffi::CString;
 use std::ffi::OsString;
-use std::ffi::c_char;
 use std::io;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
@@ -35,16 +34,8 @@ use crate::ExitCode;
 use crate::Policy;
 use crate::sys::seatbelt;
 
-unsafe extern "C" {
-    // libsandbox, part of libSystem. The same calls `sandbox-exec -p` makes.
-    fn sandbox_init_with_parameters(
-        profile: *const c_char,
-        flags: u64,
-        parameters: *const *const c_char,
-        errorbuf: *mut *mut c_char,
-    ) -> libc::c_int;
-    fn sandbox_free_error(errorbuf: *mut c_char);
-}
+/// macOS' own tool that applies a profile and runs a command under it.
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 /// The path the kernel gives `path`'s file: no symlinks, `/private/tmp` for
 /// `/tmp`, and each name spelled as on disk, whatever case it was given in.
@@ -274,54 +265,101 @@ struct ParentWatch {
 }
 
 impl ParentWatch {
-    fn start(target: i32) -> Option<Self> {
-        // SAFETY: getppid has no preconditions.
-        let parent = unsafe { libc::getppid() };
+    /// Watch `parent`, roomwrap's parent when the run began. Fails, so the
+    /// run can stop, when the watch can't be set up; kills the command at
+    /// once when the parent is already gone.
+    fn start(parent: libc::pid_t, target: i32) -> io::Result<Option<Self>> {
+        // Started by launchd, or already orphaned when the run began:
+        // nothing to wait for.
         if parent <= 1 {
-            return None;
+            return Ok(None);
         }
         let mut pipe = [0; 2];
         // SAFETY: a pipe to wake the watch with.
         if unsafe { libc::pipe(pipe.as_mut_ptr()) } != 0 {
-            return None;
+            return Err(io::Error::last_os_error());
         }
         for fd in pipe {
             // SAFETY: fd is one of ours.
             unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
         }
         let [read, write] = pipe;
-        let thread = std::thread::spawn(move || {
-            // SAFETY: a kqueue watching the parent's exit and the wake pipe;
-            // all values are plain data.
+        let close_pipe = || {
+            // SAFETY: closing our own pipe.
             unsafe {
-                let queue = libc::kqueue();
-                if queue >= 0 {
-                    let mut changes: [libc::kevent; 2] = std::mem::zeroed();
-                    changes[0].ident = parent as usize;
-                    changes[0].filter = libc::EVFILT_PROC;
-                    changes[0].flags = libc::EV_ADD | libc::EV_ONESHOT;
-                    changes[0].fflags = libc::NOTE_EXIT;
-                    changes[1].ident = read as usize;
-                    changes[1].filter = libc::EVFILT_READ;
-                    changes[1].flags = libc::EV_ADD;
-                    let mut event: libc::kevent = std::mem::zeroed();
+                libc::close(read);
+                libc::close(write);
+            }
+        };
+        // SAFETY: a new kqueue; registering plain data on it.
+        let queue = unsafe { libc::kqueue() };
+        if queue < 0 {
+            let error = io::Error::last_os_error();
+            close_pipe();
+            return Err(error);
+        }
+        let mut changes: [libc::kevent; 2] = unsafe { std::mem::zeroed() };
+        changes[0].ident = parent as usize;
+        changes[0].filter = libc::EVFILT_PROC;
+        changes[0].flags = libc::EV_ADD | libc::EV_ONESHOT;
+        changes[0].fflags = libc::NOTE_EXIT;
+        changes[1].ident = read as usize;
+        changes[1].filter = libc::EVFILT_READ;
+        changes[1].flags = libc::EV_ADD;
+        // SAFETY: registering the two events, receiving none.
+        let added = unsafe {
+            libc::kevent(
+                queue,
+                changes.as_ptr(),
+                2,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        let error = io::Error::last_os_error();
+        // SAFETY: getppid has no preconditions.
+        let gone = unsafe { libc::getppid() } != parent;
+        if added < 0 && !(error.raw_os_error() == Some(libc::ESRCH) || gone) {
+            // SAFETY: closing our own descriptors.
+            unsafe { libc::close(queue) };
+            close_pipe();
+            return Err(error);
+        }
+        if added < 0 || gone {
+            // The parent died before the watch was in place.
+            kill_target(target, libc::SIGKILL);
+            // SAFETY: closing our own descriptors.
+            unsafe { libc::close(queue) };
+            close_pipe();
+            return Ok(None);
+        }
+        let thread = std::thread::spawn(move || {
+            // SAFETY: waiting on our kqueue; all values are plain data.
+            unsafe {
+                let mut event: libc::kevent = std::mem::zeroed();
+                let n = loop {
                     let n =
-                        libc::kevent(queue, changes.as_ptr(), 2, &mut event, 1, std::ptr::null());
-                    let parent_gone = (n > 0 && event.filter == libc::EVFILT_PROC)
-                        // The parent may have died before the watch started.
-                        || libc::getppid() != parent;
-                    if parent_gone {
-                        kill_target(target, libc::SIGKILL);
+                        libc::kevent(queue, std::ptr::null(), 0, &mut event, 1, std::ptr::null());
+                    if n >= 0 || *libc::__error() != libc::EINTR {
+                        break n;
                     }
-                    libc::close(queue);
+                };
+                let parent_gone =
+                    (n > 0 && event.filter == libc::EVFILT_PROC) || libc::getppid() != parent;
+                // A failed wait can't tell the parent is alive: stop the
+                // command rather than leave it unwatched.
+                if parent_gone || n < 0 {
+                    kill_target(target, libc::SIGKILL);
                 }
+                libc::close(queue);
                 libc::close(read);
             }
         });
-        Some(Self {
+        Ok(Some(Self {
             wake: write,
             thread: Some(thread),
-        })
+        }))
     }
 }
 
@@ -369,11 +407,41 @@ unsafe fn close_inherited(buf: *mut libc::proc_fdinfo, bytes: libc::c_int) {
     }
 }
 
-fn cstring(text: &str, what: &str) -> Result<CString, Error> {
-    CString::new(text).map_err(|_| Error::InvalidPolicy(format!("{what} contains a NUL byte")))
+/// The program the command names, found the way `execvp` would with the
+/// command's own `PATH`, so roomwrap can report a missing program itself.
+fn find_program(program: &str, cwd: &Path, env: &[(OsString, OsString)]) -> Result<PathBuf, Error> {
+    use std::os::unix::fs::PermissionsExt;
+    let runnable = |path: &Path| {
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if program.contains('/') {
+        let path = cwd.join(program);
+        return if runnable(&path) {
+            Ok(PathBuf::from(program))
+        } else {
+            Err(Error::Spawn(format!(
+                "{program}: not found or not runnable"
+            )))
+        };
+    }
+    let path = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| "/usr/bin:/bin:/usr/sbin:/sbin".into());
+    std::env::split_paths(&path)
+        .map(|dir| cwd.join(dir).join(program))
+        .find(|candidate| runnable(candidate))
+        .ok_or_else(|| Error::Spawn(format!("{program}: not found")))
 }
 
 pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error> {
+    // The parent to outlive, taken before anything can make roomwrap an
+    // orphan.
+    // SAFETY: getppid has no preconditions.
+    let parent = unsafe { libc::getppid() };
     // macOS' own folders first, so the user's rules can cover them; the
     // run's temp folder last, so no rule can.
     let mut rules: Vec<(PathBuf, Access)> = Vec::new();
@@ -403,16 +471,6 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
     let locked = seatbelt::write_locks(&rules, Path::is_dir);
     let profile = seatbelt::profile(&rules, &locked, policy.network, policy.desktop);
 
-    // Everything the child needs is built here, before the fork.
-    let profile_text = cstring(&profile.text, "the profile")?;
-    let mut param_strings: Vec<CString> = Vec::new();
-    for (key, value) in &profile.params {
-        param_strings.push(cstring(key, "a parameter name")?);
-        param_strings.push(cstring(value, value)?);
-    }
-    let mut param_ptrs: Vec<*const c_char> = param_strings.iter().map(|s| s.as_ptr()).collect();
-    param_ptrs.push(std::ptr::null());
-
     let mut base: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     for key in ["TMPDIR", "TMP", "TEMP"] {
         base.retain(|(k, _)| k != key);
@@ -431,17 +489,27 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
     let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity(8192);
     let fds_ptr = fds.as_mut_ptr() as usize;
     let fds_bytes = (fds.capacity() * std::mem::size_of::<libc::proc_fdinfo>()) as libc::c_int;
-    let mut child = std::process::Command::new(&command.argv[0]);
-    child.args(&command.argv[1..]).env_clear().envs(env);
-    if let Some(dir) = &command.cwd {
-        child.current_dir(dir);
+    let cwd = match &command.cwd {
+        Some(dir) => dir.clone(),
+        None => {
+            std::env::current_dir().map_err(|e| Error::Setup(format!("the current folder: {e}")))?
+        }
+    };
+    let program = find_program(&command.argv[0], &cwd, &env)?;
+    let mut child = std::process::Command::new(SANDBOX_EXEC);
+    child.arg("-p").arg(&profile.text);
+    for (key, value) in &profile.params {
+        child.arg("-D").arg(format!("{key}={value}"));
     }
-    // Addresses as integers, since the closure must be Send.
-    let profile_ptr = profile_text.as_ptr() as usize;
-    let params_ptr = param_ptrs.as_ptr() as usize;
+    child
+        .arg("--")
+        .arg(&program)
+        .args(&command.argv[1..])
+        .env_clear()
+        .envs(env)
+        .current_dir(&cwd);
     // SAFETY: the closure runs in the forked child before exec and only
-    // makes the calls `sandbox-exec` makes there; the pointers stay valid
-    // because the strings outlive the spawn.
+    // makes system calls, into memory made before the fork.
     unsafe {
         child.pre_exec(move || {
             for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
@@ -452,42 +520,30 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
                 return Err(io::Error::last_os_error());
             }
             close_inherited(fds_ptr as *mut libc::proc_fdinfo, fds_bytes);
-            let mut error: *mut c_char = std::ptr::null_mut();
-            if sandbox_init_with_parameters(
-                profile_ptr as *const c_char,
-                0,
-                params_ptr as *const *const c_char,
-                &mut error,
-            ) != 0
-            {
-                if !error.is_null() {
-                    let prefix = b"roomwrap: the sandbox profile was refused: ";
-                    libc::write(libc::STDERR_FILENO, prefix.as_ptr().cast(), prefix.len());
-                    libc::write(libc::STDERR_FILENO, error.cast(), libc::strlen(error));
-                    libc::write(libc::STDERR_FILENO, b"\n".as_ptr().cast(), 1);
-                    sandbox_free_error(error);
-                }
-                return Err(io::Error::other("sandbox_init failed"));
-            }
             Ok(())
         });
     }
 
     let mut process = child
         .spawn()
-        .map_err(|e| Error::Spawn(format!("{}: {e}", Path::new(&command.argv[0]).display())))?;
+        .map_err(|e| Error::Spawn(format!("{SANDBOX_EXEC}: {e}")))?;
     let pid = process.id() as i32;
     let target = if own_group { -pid } else { pid };
     let registered = Registered::new(target);
-    let watch = ParentWatch::start(target);
-    drop(param_ptrs);
-    drop(profile_text);
-    drop(param_strings);
     drop(fds);
+    let watch = match ParentWatch::start(parent, target) {
+        Ok(watch) => watch,
+        Err(e) => {
+            kill_target(target, libc::SIGKILL);
+            let _ = process.wait();
+            return Err(Error::Setup(format!("watching roomwrap's parent: {e}")));
+        }
+    };
 
     let status = process.wait();
-    if own_group {
-        // Whatever the command left running goes with it.
+    if own_group || status.is_err() {
+        // Whatever the command left running goes with it, and a command
+        // roomwrap can no longer wait for is stopped.
         kill_target(target, libc::SIGKILL);
     }
     drop(watch);

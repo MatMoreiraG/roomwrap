@@ -154,8 +154,14 @@ On Windows:
   and the container check only counts entries for the container's own SIDs.
   Your files grant the container nothing, so it starts with access to none
   of them.
+- Each rule's path is resolved to the file or folder on disk, which is held
+  open, so it can't be renamed, while the run is set up. Paths are then
+  compared exactly as spelled on disk, so `C:\Repo` is not taken for a
+  case-sensitive `C:\repo`.
 - Each rule gets its own **capability**, derived from the profile, the kind
-  of rule and the path, plus an inheritable allow entry for it on the path.
+  of rule, the path and the file's identity on disk, plus an inheritable
+  allow entry for it on the path. A file moved into a path takes no grant of
+  the file that was there before.
   The container holds only this run's capabilities, so entries left by runs
   with other rules have no effect on it. They stay on disk so the next run
   starts fast; `--revoke` removes them.
@@ -163,12 +169,17 @@ On Windows:
   `--tmpfs` path, or an `--ro-bind` path inside a `--bind`, stops inheriting
   the entries for this run's capabilities: its inherited entries are copied
   in as its own, minus those, and inheritance is cut. When the run ends it
-  gets back the entries it had and inherits again. Runs at the same time
-  share the cut: the first saves the path's own entries under
-  `%LOCALAPPDATA%\roomwrap\carves`, and the last one to end puts them back.
+  gets back the entries it had and inherits again. The grants Windows gives
+  every app container (`ALL APPLICATION PACKAGES`) are cut too, and a path
+  with no DACL at all, which anyone may open, is refused. Runs at the same
+  time share the cut: the first saves the path's own entries, whole, under
+  `%LOCALAPPDATA%\roomwrap\carves` before changing anything, and the last
+  one to end puts them back, on the same file only and keeping entries
+  others added meanwhile. A run whose rules would let the command write in
+  `%LOCALAPPDATA%\roomwrap` hides that folder from it.
 - No network capability means no network. With the network on, the container
   takes one of 16 fixed names (`rw.loopback.0` to `rw.loopback.15`), held by
-  a named mutex for the run; `--allow-loopback` exempts those names from the
+  a lock file of the user for the run; `--allow-loopback` exempts those names from the
   loopback block. Its profile is still created fresh and deleted after the
   run, so `TEMP` stays private.
 - The command starts on a **window station and desktop made for the run**,
@@ -176,17 +187,24 @@ On Windows:
   windows, hooks and the clipboard per window station, so the command can't
   reach yours.
 - A **job object** kills the whole process tree when the command exits.
+- The program is looked up on the command's `PATH`, then in Windows' own
+  folders, never in the working folder or roomwrap's folder, where Windows
+  itself would look first. A script for `cmd /c` must be one argument: cmd
+  joins the words after `/c` into one script, so a word meant as data could
+  run as a command, and roomwrap refuses that.
 
 On macOS:
 
 - Each run gets a **Seatbelt profile** made from its rules and denying
-  everything else, applied to the command between fork and exec, the way
-  `sandbox-exec -p` does. Rule paths are resolved first, through symlinks
+  everything else, applied by macOS' own `/usr/bin/sandbox-exec -p` before
+  it starts the command. Rule paths are resolved first, through symlinks
   and to the spelling on disk (Seatbelt compares names, so `~/SECRET` must
   hide `~/secret`). Rules that later rules cover are dropped, then each read
   or read-write rule allows its subtree minus the deeper rules inside it.
-  Paths go in as profile parameters, never as profile text. Nothing is
-  written to disk, so runs at the same time never touch each other.
+  Paths go in as profile parameters, never as profile text. A hidden path
+  is also denied after every allow, so nothing the profile allows every run
+  (devices, the top folder) shows through it. Nothing is written to disk,
+  so runs at the same time never touch each other.
 - Seatbelt checks names, not files, so a writable folder that holds a deeper
   rule could otherwise be renamed to move a hidden path out from under its
   rule. The bound folders themselves, and every writable folder above a
@@ -226,6 +244,12 @@ On Windows:
 - **Processes are visible.** Windows has no PID namespace. The command can
   list other processes but cannot open or signal yours, because they don't
   grant the container any access.
+- **A folder you move during a run keeps its entries.** Windows does not
+  recompute inherited entries on a move, so a folder you move from a
+  writable part of a bind into a read-only or hidden part while a run is
+  going stays open to that run. The next run puts it right when it sets up
+  its rules. The command itself can't make such a move, since it can't write
+  in those parts.
 - **Shared console.** The command writes to roomwrap's console, like a
   bubblewrap command without `--new-session`. Its windows, though, go to a
   desktop no one sees, so a GUI program needs `--share-desktop` to be used.
@@ -261,6 +285,7 @@ On macOS:
 - **Folders above a deeper rule can't be renamed or deleted** during the run
   (see How it works), unlike with bwrap.
 - **Paths must be valid UTF-8**; others are refused (APFS rejects them anyway).
+  Environment variables pass through as they are.
 - **A path you did not bind gives "Operation not permitted", not "No such
   file".** Most programs treat both as a missing file, but a few stop: git
   does when it may not read `~/.gitconfig`, so bind the home read-only or

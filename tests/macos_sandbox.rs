@@ -652,3 +652,89 @@ fn a_symlink_cannot_reach_a_hidden_path() {
         "a symlink reached a --tmpfs/--hide path"
     );
 }
+
+/// A folder whose name looks like profile text is bound and hidden like any
+/// other: paths reach Seatbelt as parameters.
+#[test]
+fn odd_folder_names_do_not_change_the_profile() {
+    let fx = Fixture::new("odd-names");
+    let odd = fx.path("work/a\") (allow default) (\"b");
+    fs::create_dir_all(odd.join("secret")).unwrap();
+    fs::write(odd.join("secret/key.txt"), "secret-content").unwrap();
+    let mut rw = in_work(&fx, &[]);
+    rw.arg("--tmpfs").arg(odd.join("secret"));
+    let out = sh(
+        rw,
+        &format!(
+            "cat {}; cat {}",
+            quoted(&odd.join("secret/key.txt")),
+            quoted(&fx.path("outside/existing.txt"))
+        ),
+    );
+    assert!(!stdout(&out).contains("secret-content"));
+    assert!(!stdout(&out).contains("outside-content"));
+}
+
+/// A hide wins over what every run is allowed, here the null device.
+#[test]
+fn a_hide_wins_over_the_built_in_devices() {
+    let fx = Fixture::new("hide-builtin");
+    let mut rw = in_work(&fx, &[]);
+    rw.args(["--tmpfs", "/dev/null"]);
+    let out = sh(rw, "echo x > /dev/null && echo wrote");
+    assert!(!stdout(&out).contains("wrote"));
+}
+
+/// A program that isn't there is reported by roomwrap itself.
+#[test]
+fn a_missing_program_is_reported() {
+    let fx = Fixture::new("missing-program");
+    let mut rw = in_work(&fx, &[]);
+    rw.args(["--", "no-such-program-here"]);
+    let out = rw.output().unwrap();
+    show("missing", &out);
+    assert_eq!(out.status.code(), Some(125));
+}
+
+/// The command is killed when roomwrap's parent dies.
+#[test]
+fn the_command_dies_with_roomwraps_parent() {
+    let fx = Fixture::new("parent-dies");
+    let script = format!(
+        "{} --bind {w} {w} -- /bin/sh -c 'echo $$; exec sleep 30' & wait",
+        quoted(Path::new(ROOMWRAP)),
+        w = quoted(&fx.path("work"))
+    );
+    let mut parent = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(parent.stdout.take().unwrap()),
+        &mut line,
+    )
+    .unwrap();
+    let pid: i32 = line.trim().parse().expect("the command's pid");
+    // The sh that started roomwrap dies; roomwrap itself goes on.
+    parent.kill().unwrap();
+    let _ = parent.wait();
+    let alive = || {
+        Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    for _ in 0..50 {
+        if !alive() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("the command {pid} outlived roomwrap's parent");
+}
