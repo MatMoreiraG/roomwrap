@@ -57,8 +57,10 @@ jobs:
       - name: Sandbox denials (on failure)
         if: failure()
         run: |
+          set +e
           cargo build
           target/debug/roomwrap -- /bin/echo probe; echo "exit $?"
+          target/debug/roomwrap --bind / / -- /bin/echo probe-all; echo "exit $?"
           sleep 2
           log show --last 10m --style compact --predicate 'sender == "Sandbox" OR eventMessage CONTAINS "Sandbox:"' | tail -150
           ls -t ~/Library/Logs/DiagnosticReports | head -3
