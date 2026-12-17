@@ -70,7 +70,10 @@ pub fn quote_windows_arg(arg: &str) -> String {
 /// cmd does not parse CRT quoting: escaping the script like a normal argument
 /// would put literal backslashes before its quotes. With /s, cmd strips
 /// exactly the outer pair of quotes and runs the rest as written.
-fn cmd_script_command_line(argv: &[String]) -> Option<String> {
+///
+/// A script split over several arguments is refused: cmd has no quoting that
+/// keeps each one a single word, so an argument could turn into more script.
+fn cmd_script_command_line(argv: &[String]) -> Option<Result<String, String>> {
     let (program, rest) = argv.split_first()?;
     let name = program.rsplit(['/', '\\']).next()?;
     if !(name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd"))
@@ -91,11 +94,11 @@ fn cmd_script_command_line(argv: &[String]) -> Option<String> {
     let script = match script {
         [] => return None,
         [only] => only.clone(),
-        many => many
-            .iter()
-            .map(|arg| quote_windows_arg(arg))
-            .collect::<Vec<_>>()
-            .join(" "),
+        _ => {
+            return Some(Err(format!(
+                "{program} {run_switch}: give the script as one argument"
+            )));
+        }
     };
     if script.contains('\0') {
         return None;
@@ -106,18 +109,19 @@ fn cmd_script_command_line(argv: &[String]) -> Option<String> {
         line.push_str(switch);
     }
     line.push_str(&format!(" /s {run_switch} \"{script}\""));
-    Some(line)
+    Some(Ok(line))
 }
 
 /// Build a Windows command line for CreateProcess-style APIs.
-pub fn argv_to_command_line(argv: &[String]) -> String {
+pub fn argv_to_command_line(argv: &[String]) -> Result<String, String> {
     if let Some(command_line) = cmd_script_command_line(argv) {
         return command_line;
     }
-    argv.iter()
+    Ok(argv
+        .iter()
         .map(|arg| quote_windows_arg(arg))
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" "))
 }
 
 // Produce a readable description for a Win32 error code.
@@ -154,7 +158,16 @@ mod tests {
     use super::argv_to_command_line;
 
     fn line(argv: &[&str]) -> String {
-        argv_to_command_line(&argv.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        argv_to_command_line(&argv.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+    }
+
+    #[test]
+    fn a_cmd_script_in_several_arguments_is_refused() {
+        let argv: Vec<String> = ["cmd.exe", "/c", "echo", "a\" & calc"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(argv_to_command_line(&argv).is_err());
     }
 
     #[test]

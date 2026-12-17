@@ -56,9 +56,7 @@ pub type ExitCode = u32;
 /// exits, any processes it left behind are killed. Returns its exit code.
 pub fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error> {
     policy.validate()?;
-    if command.argv.is_empty() || command.argv[0].is_empty() {
-        return Err(Error::InvalidPolicy("no command given".to_string()));
-    }
+    command.validate()?;
     sys::run(policy, command)
 }
 

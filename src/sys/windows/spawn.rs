@@ -5,10 +5,14 @@
 //! Start the command in its app container, inside a job object that kills
 //! the whole process tree when the run ends, and wait for it.
 
+use std::ffi::OsString;
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::path::PathBuf;
 
 use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::Foundation::GetHandleInformation;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT;
@@ -91,18 +95,15 @@ fn create_kill_on_close_job() -> Result<OwnedHandle, Error> {
 }
 
 /// UTF-16 environment block, sorted case-insensitively as Windows expects.
-fn environment_block(env: &[(String, String)]) -> Vec<u16> {
-    let mut entries: Vec<&(String, String)> = env.iter().collect();
-    entries.sort_by(|a, b| {
-        a.0.to_uppercase()
-            .cmp(&b.0.to_uppercase())
-            .then(a.0.cmp(&b.0))
-    });
+fn environment_block(env: &[(OsString, OsString)]) -> Vec<u16> {
+    let upper = |k: &OsString| k.to_string_lossy().to_uppercase();
+    let mut entries: Vec<&(OsString, OsString)> = env.iter().collect();
+    entries.sort_by(|a, b| upper(&a.0).cmp(&upper(&b.0)).then(a.0.cmp(&b.0)));
     let mut block = Vec::new();
     for (key, value) in entries {
-        let mut entry = to_wide(format!("{key}={value}"));
-        entry.pop();
-        block.extend_from_slice(&entry);
+        block.extend(key.encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
         block.push(0);
     }
     if block.is_empty() {
@@ -118,19 +119,101 @@ unsafe extern "system" fn ignore_interrupts(ctrl_type: u32) -> BOOL {
     BOOL::from(ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT)
 }
 
-/// The standard handles to pass on, made inheritable. Missing or invalid
-/// ones are left out.
-fn inheritable_std_handles() -> [HANDLE; 3] {
-    [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|which| {
-        let handle = unsafe { GetStdHandle(which) };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return std::ptr::null_mut();
+/// The standard handles to pass on, made inheritable for the call that
+/// starts the command; dropping this puts back how they were, so no other
+/// child of this process inherits them. Missing or invalid ones are left out.
+struct StdHandles {
+    handles: [HANDLE; 3],
+    before: Vec<(HANDLE, u32)>,
+}
+
+impl StdHandles {
+    fn take() -> Self {
+        let mut before = Vec::new();
+        let handles = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|which| {
+            let handle = unsafe { GetStdHandle(which) };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return std::ptr::null_mut();
+            }
+            let mut flags = 0u32;
+            if unsafe { GetHandleInformation(handle, &mut flags) } == 0 {
+                return std::ptr::null_mut();
+            }
+            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
+                == 0
+            {
+                return std::ptr::null_mut();
+            }
+            if !before.iter().any(|(h, _)| *h == handle) {
+                before.push((handle, flags & HANDLE_FLAG_INHERIT));
+            }
+            handle
+        });
+        Self { handles, before }
+    }
+}
+
+impl Drop for StdHandles {
+    fn drop(&mut self) {
+        for (handle, flags) in &self.before {
+            unsafe { SetHandleInformation(*handle, HANDLE_FLAG_INHERIT, *flags) };
         }
-        if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
-            return std::ptr::null_mut();
+    }
+}
+
+/// The variable `name` of `env`, the way Windows looks names up.
+fn env_var(env: &[(OsString, OsString)], name: &str) -> Option<String> {
+    env.iter()
+        .rev()
+        .find(|(k, _)| crate::policy::same_var(k, name.as_ref()))
+        .map(|(_, v)| v.to_string_lossy().into_owned())
+}
+
+/// The program `argv[0]` names. A bare name is looked up in the command's
+/// `PATH` (roomwrap's own when the command has none) and then Windows' own
+/// folders, never in the working folder or roomwrap's folder, where Windows
+/// would look first and where a file planted by an earlier run could stand
+/// in for the program. A path is taken from the working folder.
+fn resolve_program(
+    program: &str,
+    cwd: &Path,
+    env: &[(OsString, OsString)],
+) -> Result<PathBuf, String> {
+    let given = Path::new(program);
+    let exts: Vec<String> = if given.extension().is_some() {
+        vec![String::new()]
+    } else {
+        env_var(env, "PATHEXT")
+            .or_else(|| std::env::var("PATHEXT").ok())
+            .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string())
+            .split(';')
+            .filter(|e| !e.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let dirs: Vec<PathBuf> = if program.contains(['\\', '/', ':']) {
+        vec![cwd.to_path_buf()]
+    } else {
+        let path = env_var(env, "PATH")
+            .or_else(|| std::env::var("PATH").ok())
+            .unwrap_or_default();
+        let windows = super::system_root();
+        path.split(';')
+            .filter(|d| !d.trim().is_empty())
+            .map(|d| PathBuf::from(d.trim().trim_matches('"')))
+            .filter(|d| d.is_absolute())
+            .chain([windows.join("System32"), windows])
+            .collect()
+    };
+    for dir in dirs {
+        for ext in &exts {
+            let candidate = dir.join(format!("{program}{ext}"));
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
         }
-        handle
-    })
+    }
+    Err(format!("{program}: not found"))
 }
 
 /// Run `argv` in the app container `container` with `capabilities` and
@@ -144,12 +227,13 @@ pub(crate) unsafe fn run_in_container(
     capabilities: &[*mut c_void],
     argv: &[String],
     cwd: &Path,
-    env: &[(String, String)],
+    env: &[(OsString, OsString)],
     desktop: Option<*mut u16>,
 ) -> Result<u32, Error> {
     let job = create_kill_on_close_job()?;
 
-    let std_handles = inheritable_std_handles();
+    let std = StdHandles::take();
+    let std_handles = std.handles;
     let mut inherited: Vec<HANDLE> = Vec::new();
     for handle in std_handles {
         if !handle.is_null() && !inherited.contains(&handle) {
@@ -185,8 +269,18 @@ pub(crate) unsafe fn run_in_container(
         si.StartupInfo.lpDesktop = desktop;
     }
 
-    let command_line = argv_to_command_line(argv);
+    let program = resolve_program(&argv[0], cwd, env).map_err(Error::Spawn)?;
+    let mut argv = argv.to_vec();
+    argv[0] = program.to_string_lossy().into_owned();
+    let command_line = argv_to_command_line(&argv).map_err(Error::Spawn)?;
     let mut command_line_w = to_wide(&command_line);
+    // Name the program outright where Windows allows it; a script goes by
+    // its full path on the command line.
+    let is_binary = program
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com"));
+    let program_w = to_wide(&program);
     let env_block = environment_block(env);
     let cwd_w = to_wide(cwd);
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
@@ -196,7 +290,11 @@ pub(crate) unsafe fn run_in_container(
     }
     let ok = unsafe {
         CreateProcessW(
-            std::ptr::null(),
+            if is_binary {
+                program_w.as_ptr()
+            } else {
+                std::ptr::null()
+            },
             command_line_w.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
@@ -215,6 +313,7 @@ pub(crate) unsafe fn run_in_container(
         }
         return Err(Error::Spawn(format!("{}: {err}", argv[0])));
     }
+    drop(std);
     let process = OwnedHandle(pi.hProcess);
     drop(OwnedHandle(pi.hThread));
 
@@ -242,10 +341,7 @@ mod tests {
 
     #[test]
     fn environment_block_is_sorted_and_double_terminated() {
-        let env = vec![
-            ("b".to_string(), "2".to_string()),
-            ("A".to_string(), "1".to_string()),
-        ];
+        let env = vec![("b".into(), "2".into()), ("A".into(), "1".into())];
         let block = environment_block(&env);
         let text = String::from_utf16(&block).unwrap();
         assert_eq!(text, "A=1\0b=2\0\0");

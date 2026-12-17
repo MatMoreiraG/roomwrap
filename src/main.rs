@@ -172,13 +172,18 @@ fn same_path(flag: &str, src: &str, dest: &str) -> Result<(), String> {
 
 type Parsed = (Action, Vec<String>);
 
+enum EnvChange {
+    Clear,
+    Set(String, String),
+    Unset(String),
+}
+
 fn parse(args: Vec<String>) -> Result<Parsed, String> {
     let mut policy = Policy::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut chdir: Option<PathBuf> = None;
-    let mut clear_env = false;
-    // Environment changes in order; the last one for a variable wins.
-    let mut env_ops: Vec<(String, Option<String>)> = Vec::new();
+    // Environment changes, kept in the order given, as bubblewrap applies them.
+    let mut env_ops: Vec<EnvChange> = Vec::new();
     let mut revoke = false;
     let first = args.first().cloned().unwrap_or_default();
     let mut iter = args.into_iter();
@@ -207,7 +212,10 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
             | "--ro-bind-try" => {
                 let src = value(&mut iter, flag)?;
                 let dest = value(&mut iter, flag)?;
-                if flag.ends_with("-try") && !Path::new(&src).exists() {
+                // Skip a missing source as bubblewrap does, but only when it
+                // is surely missing: a source that can't be checked is kept,
+                // so a read-only rule inside a writable one is never dropped.
+                if flag.ends_with("-try") && matches!(Path::new(&src).try_exists(), Ok(false)) {
                     continue;
                 }
                 same_path(flag, &src, &dest)?;
@@ -227,13 +235,10 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
             "--setenv" => {
                 let key = value(&mut iter, flag)?;
                 let val = value(&mut iter, flag)?;
-                env_ops.push((key, Some(val)));
+                env_ops.push(EnvChange::Set(key, val));
             }
-            "--unsetenv" => env_ops.push((value(&mut iter, flag)?, None)),
-            "--clearenv" => {
-                clear_env = true;
-                env_ops.clear();
-            }
+            "--unsetenv" => env_ops.push(EnvChange::Unset(value(&mut iter, flag)?)),
+            "--clearenv" => env_ops.push(EnvChange::Clear),
             "--die-with-parent" => {}
             "--profile" => policy = policy.profile(value(&mut iter, flag)?),
             "--revoke" => revoke = true,
@@ -274,18 +279,11 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
     if let Some(dir) = chdir {
         command = command.current_dir(dir);
     }
-    if clear_env {
-        command = command.env_clear();
-    }
-    let mut last: Vec<(String, Option<String>)> = Vec::new();
-    for (key, val) in env_ops {
-        last.retain(|(k, _)| !k.eq_ignore_ascii_case(&key));
-        last.push((key, val));
-    }
-    for (key, val) in last {
-        command = match val {
-            Some(val) => command.env(key, val),
-            None => command.env_remove(key),
+    for change in env_ops {
+        command = match change {
+            EnvChange::Clear => command.env_clear(),
+            EnvChange::Set(key, val) => command.env(key, val),
+            EnvChange::Unset(key) => command.env_remove(key),
         };
     }
     Ok((Action::Run(policy, command), warnings))
@@ -418,10 +416,13 @@ mod tests {
     }
 
     #[test]
-    fn last_environment_change_wins() {
+    fn environment_changes_keep_their_order() {
         assert_eq!(
-            action(&["--setenv", "A", "1", "--unsetenv", "a", "c"]),
-            Action::Run(Policy::new(), Command::new("c").env_remove("a"))
+            action(&["--setenv", "A", "1", "--unsetenv", "A", "c"]),
+            Action::Run(
+                Policy::new(),
+                Command::new("c").env("A", "1").env_remove("A")
+            )
         );
         assert_eq!(
             action(&[
@@ -434,7 +435,10 @@ mod tests {
                 "2",
                 "c"
             ]),
-            Action::Run(Policy::new(), Command::new("c").env_clear().env("B", "2"))
+            Action::Run(
+                Policy::new(),
+                Command::new("c").env("A", "1").env_clear().env("B", "2")
+            )
         );
     }
 

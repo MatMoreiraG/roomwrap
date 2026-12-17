@@ -899,3 +899,81 @@ fn a_short_name_does_not_reach_a_hidden_path() {
         "an 8.3 short name reached a hidden path"
     );
 }
+
+/// A program found in roomwrap's working folder must not stand in for the
+/// one the command names: Windows would look there first, and an earlier run
+/// can leave files in a writable folder.
+#[test]
+fn a_program_planted_in_the_working_folder_is_not_run() {
+    let fx = Fixture::new("planted");
+    let planted = fx.path("work\\hostname.exe");
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    fs::copy(system.join("whoami.exe"), &planted).unwrap();
+    let mut rw = fx.roomwrap();
+    rw.current_dir(fx.path("work")).args(["--", "hostname"]);
+    let out = rw.output().expect("run roomwrap");
+    show("hostname", &out);
+    assert!(out.status.success());
+    let printed = stdout(&out);
+    assert!(
+        !printed.contains('\\'),
+        "the planted program ran instead of hostname: {printed}"
+    );
+    assert_eq!(
+        printed.trim().to_lowercase(),
+        std::env::var("COMPUTERNAME").unwrap().to_lowercase()
+    );
+}
+
+/// cmd joins the words after /c into one script, so a word meant as data
+/// could add commands; roomwrap asks for the script as one argument.
+#[test]
+fn a_cmd_script_in_several_words_is_refused() {
+    let fx = Fixture::new("cmd-words");
+    let mut rw = fx.roomwrap();
+    rw.args(["--", "cmd.exe", "/d", "/c", "echo", "a&echo", "injected"]);
+    let out = rw.output().expect("run roomwrap");
+    show("cmd words", &out);
+    assert_eq!(out.status.code(), Some(125));
+    assert!(!stdout(&out).contains("injected"));
+}
+
+/// `--ro-bind-try` on a path that exists still makes it read-only.
+#[test]
+fn ro_bind_try_on_an_existing_path_still_applies() {
+    let fx = Fixture::new("ro-try");
+    let mut rw = Command::new(ROOMWRAP);
+    let work = fx.path("work");
+    let locked = fx.path("work/locked");
+    rw.arg("--profile")
+        .arg(&fx.profile)
+        .arg("--bind")
+        .arg(&work)
+        .arg(&work)
+        .arg("--ro-bind-try")
+        .arg(&locked)
+        .arg(&locked);
+    let target = locked.join("new.txt");
+    let out = cmd_c(rw, &format!("echo nope> {}", quoted(&target)));
+    assert!(!out.status.success());
+    assert!(!target.exists(), "a write went through --ro-bind-try");
+}
+
+/// Variables are changed in the order given, as in bubblewrap.
+#[test]
+fn environment_changes_apply_in_order() {
+    let fx = Fixture::new("env-order");
+    let mut rw = fx.roomwrap();
+    rw.args([
+        "--setenv",
+        "RW_A",
+        "1",
+        "--unsetenv",
+        "RW_A",
+        "--setenv",
+        "RW_B",
+        "2",
+    ]);
+    let out = cmd_c(rw, "echo [%RW_A%][%RW_B%]");
+    assert!(stdout(&out).contains("[%RW_A%][2]"), "{}", stdout(&out));
+}

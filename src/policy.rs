@@ -4,6 +4,7 @@
 
 //! What a sandboxed command may touch, and the command itself.
 
+use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -173,9 +174,26 @@ impl Policy {
 pub struct Command {
     pub(crate) argv: Vec<String>,
     pub(crate) cwd: Option<PathBuf>,
-    pub(crate) clear_env: bool,
-    pub(crate) set_env: Vec<(String, String)>,
-    pub(crate) unset_env: Vec<String>,
+    /// Changes to the environment, applied in order.
+    pub(crate) env_ops: Vec<EnvOp>,
+}
+
+/// One change to the command's environment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EnvOp {
+    Clear,
+    Set(String, String),
+    Unset(String),
+}
+
+/// Whether two variable names are the same one: regardless of case on
+/// Windows, exactly elsewhere.
+pub(crate) fn same_var(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy().to_uppercase() == b.to_string_lossy().to_uppercase()
+    } else {
+        a == b
+    }
 }
 
 impl Command {
@@ -185,9 +203,7 @@ impl Command {
         Self {
             argv: vec![program.into()],
             cwd: None,
-            clear_env: false,
-            set_env: Vec::new(),
-            unset_env: Vec::new(),
+            env_ops: Vec::new(),
         }
     }
 
@@ -213,22 +229,65 @@ impl Command {
         self
     }
 
-    /// Start from an empty environment instead of inheriting this process's.
+    /// Drop every variable set so far, this process's included. Changes
+    /// apply in the order they are made, as bubblewrap's `--clearenv`.
     pub fn env_clear(mut self) -> Self {
-        self.clear_env = true;
+        self.env_ops.push(EnvOp::Clear);
         self
     }
 
     /// Set an environment variable.
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.set_env.push((key.into(), value.into()));
+        self.env_ops.push(EnvOp::Set(key.into(), value.into()));
         self
     }
 
     /// Remove an environment variable.
     pub fn env_remove(mut self, key: impl Into<String>) -> Self {
-        self.unset_env.push(key.into());
+        self.env_ops.push(EnvOp::Unset(key.into()));
         self
+    }
+
+    /// Refuse what can't be passed on as given: an empty command, a NUL in
+    /// an argument, the folder or a variable, and a variable name that is
+    /// empty or holds `=`, which would add or cut variables.
+    pub(crate) fn validate(&self) -> Result<(), crate::Error> {
+        let bad = |what: &str| Err(crate::Error::InvalidPolicy(what.to_string()));
+        if self.argv.first().is_none_or(String::is_empty) {
+            return bad("no command given");
+        }
+        if self.argv.iter().any(|a| a.contains('\0')) {
+            return bad("an argument holds a NUL character");
+        }
+        if self
+            .cwd
+            .as_ref()
+            .is_some_and(|d| d.as_os_str().to_string_lossy().contains('\0'))
+        {
+            return bad("the working folder holds a NUL character");
+        }
+        for op in &self.env_ops {
+            let (key, value) = match op {
+                EnvOp::Clear => continue,
+                EnvOp::Set(key, value) => (key, Some(value)),
+                EnvOp::Unset(key) => (key, None),
+            };
+            if key.is_empty() || key.contains(['=', '\0']) {
+                return bad(&format!("bad environment variable name {key:?}"));
+            }
+            if value.is_some_and(|v| v.contains('\0')) {
+                return bad(&format!("the value of {key} holds a NUL character"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the command removes `key` at some point.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn unsets(&self, key: &str) -> bool {
+        self.env_ops
+            .iter()
+            .any(|op| matches!(op, EnvOp::Unset(k) if same_var(k.as_ref(), key.as_ref())))
     }
 
     /// The program and its arguments.
@@ -236,16 +295,19 @@ impl Command {
         &self.argv
     }
 
-    /// Build the environment the command will see, starting from `base`.
-    /// Keys compare case-insensitively, as on Windows.
-    pub(crate) fn environment(&self, base: Vec<(String, String)>) -> Vec<(String, String)> {
-        let mut env = if self.clear_env { Vec::new() } else { base };
-        for key in &self.unset_env {
-            env.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
-        }
-        for (key, value) in &self.set_env {
-            env.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
-            env.push((key.clone(), value.clone()));
+    /// Build the environment the command will see, starting from `base`,
+    /// which may hold names and values that are not valid Unicode.
+    pub(crate) fn environment(&self, base: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+        let mut env = base;
+        for op in &self.env_ops {
+            match op {
+                EnvOp::Clear => env.clear(),
+                EnvOp::Unset(key) => env.retain(|(k, _)| !same_var(k, key.as_ref())),
+                EnvOp::Set(key, value) => {
+                    env.retain(|(k, _)| !same_var(k, key.as_ref()));
+                    env.push((key.into(), value.into()));
+                }
+            }
         }
         env
     }
@@ -422,26 +484,46 @@ mod tests {
     }
 
     #[test]
-    fn environment_applies_clear_unset_and_set() {
-        let base = vec![
-            ("Path".to_string(), "C:\\bin".to_string()),
-            ("SECRET".to_string(), "1".to_string()),
-            ("Keep".to_string(), "yes".to_string()),
-        ];
+    fn environment_applies_changes_in_order() {
+        let os = |pairs: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
+            pairs.iter().map(|(k, v)| (k.into(), v.into())).collect()
+        };
+        let base = os(&[("PATH", "/bin"), ("SECRET", "1"), ("Keep", "yes")]);
         let cmd = Command::new("x")
-            .env_remove("secret")
-            .env("PATH", "D:\\bin");
+            .env_remove("SECRET")
+            .env("PATH", "/usr/bin");
         assert_eq!(
             cmd.environment(base.clone()),
-            vec![
-                ("Keep".to_string(), "yes".to_string()),
-                ("PATH".to_string(), "D:\\bin".to_string()),
-            ]
+            os(&[("Keep", "yes"), ("PATH", "/usr/bin")])
         );
-        let cleared = Command::new("x").env_clear().env("A", "b");
+        let cleared = Command::new("x").env("Z", "1").env_clear().env("A", "b");
+        assert_eq!(cleared.environment(base.clone()), os(&[("A", "b")]));
+        // A later removal cancels an earlier setting.
+        let undone = Command::new("x").env("A", "1").env_remove("A");
+        assert_eq!(undone.environment(Vec::new()), os(&[]));
+        // Names are case-sensitive except on Windows.
+        let other_case = Command::new("x").env_remove("secret");
         assert_eq!(
-            cleared.environment(base),
-            vec![("A".to_string(), "b".to_string())]
+            other_case.environment(base.clone()).len(),
+            if cfg!(windows) { 2 } else { 3 }
         );
+        // Names and values that are not Unicode pass through.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let odd = vec![(OsString::from("ODD"), OsString::from_vec(vec![0xff]))];
+            assert_eq!(Command::new("x").environment(odd.clone()), odd);
+        }
+    }
+
+    #[test]
+    fn commands_that_cannot_be_passed_on_are_refused() {
+        assert!(Command::new("x").validate().is_ok());
+        assert!(Command::new("").validate().is_err());
+        assert!(Command::new("x").arg("a\0b").validate().is_err());
+        assert!(Command::new("x").env("A=B", "1").validate().is_err());
+        assert!(Command::new("x").env("", "1").validate().is_err());
+        assert!(Command::new("x").env("A", "1\0B=2").validate().is_err());
+        assert!(Command::new("x").env_remove("A\0").validate().is_err());
     }
 }

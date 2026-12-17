@@ -17,6 +17,7 @@
 //! passed on; every other open file is closed for the command.
 
 use std::ffi::CString;
+use std::ffi::OsString;
 use std::ffi::c_char;
 use std::io;
 use std::os::unix::ffi::OsStringExt;
@@ -412,15 +413,15 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
     let mut param_ptrs: Vec<*const c_char> = param_strings.iter().map(|s| s.as_ptr()).collect();
     param_ptrs.push(std::ptr::null());
 
-    let mut base: Vec<(String, String)> = std::env::vars().collect();
+    let mut base: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     for key in ["TMPDIR", "TMP", "TEMP"] {
         base.retain(|(k, _)| k != key);
-        base.push((key.to_string(), temp_dir.clone()));
+        base.push((key.into(), temp_dir.clone().into()));
     }
     let mut env = command.environment(base);
     for key in ["TMPDIR", "TMP", "TEMP"] {
-        if !env.iter().any(|(k, _)| k == key) && !command.unset_env.iter().any(|k| k == key) {
-            env.push((key.to_string(), temp_dir.clone()));
+        if !env.iter().any(|(k, _)| k == key) && !command.unsets(key) {
+            env.push((key.into(), temp_dir.clone().into()));
         }
     }
 

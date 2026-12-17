@@ -30,10 +30,13 @@
 //! holds across every Windows session of the user and is let go when a run
 //! dies.
 
-use super::winutil::to_wide;
+use super::object;
+use super::object::Id;
 use anyhow::Result;
 use anyhow::anyhow;
 use std::ffi::c_void;
+use std::fs::File;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::path::PathBuf;
 use windows_sys::Win32::Foundation::CloseHandle;
@@ -51,9 +54,9 @@ use windows_sys::Win32::Security::ACL_REVISION;
 use windows_sys::Win32::Security::ACL_SIZE_INFORMATION;
 use windows_sys::Win32::Security::AclSizeInformation;
 use windows_sys::Win32::Security::AddAce;
-use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
+use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
 use windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT;
-use windows_sys::Win32::Security::Authorization::SetNamedSecurityInfoW;
+use windows_sys::Win32::Security::Authorization::SetSecurityInfo;
 use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::EqualSid;
 use windows_sys::Win32::Security::GetAce;
@@ -63,6 +66,8 @@ use windows_sys::Win32::Security::InitializeAcl;
 use windows_sys::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::SE_DACL_PROTECTED;
 use windows_sys::Win32::Security::UNPROTECTED_DACL_SECURITY_INFORMATION;
+use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 use windows_sys::Win32::System::Threading::GetProcessTimes;
@@ -77,6 +82,8 @@ const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 /// lets go, and the last run to let go puts the path back.
 pub struct Carve {
     path: PathBuf,
+    /// The object cut.
+    id: Id,
     /// Where the cut's shared state lives.
     dir: PathBuf,
     /// This hold's file in `dir`.
@@ -96,14 +103,15 @@ impl Drop for Dacl {
     }
 }
 
-unsafe fn read_dacl(path: &Path) -> Result<(Dacl, bool)> {
+/// The DACL of an open object, and whether it is protected.
+unsafe fn read_dacl(file: &File) -> Result<(Dacl, bool)> {
     let mut dacl = Dacl {
         sd: std::ptr::null_mut(),
         acl: std::ptr::null_mut(),
     };
     let code = unsafe {
-        GetNamedSecurityInfoW(
-            to_wide(path).as_ptr(),
+        GetSecurityInfo(
+            file.as_raw_handle() as _,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
@@ -114,7 +122,7 @@ unsafe fn read_dacl(path: &Path) -> Result<(Dacl, bool)> {
         )
     };
     if code != ERROR_SUCCESS {
-        return Err(anyhow!("GetNamedSecurityInfoW failed: {code}"));
+        return Err(anyhow!("GetSecurityInfo failed: {code}"));
     }
     let mut control: u16 = 0;
     let mut revision: u32 = 0;
@@ -192,11 +200,11 @@ unsafe fn build_acl(aces: &[Vec<u8>]) -> Result<Vec<u32>> {
     Ok(buffer)
 }
 
-unsafe fn write_dacl(path: &Path, aces: &[Vec<u8>], info: u32) -> Result<()> {
+unsafe fn write_dacl(file: &File, aces: &[Vec<u8>], info: u32) -> Result<()> {
     let mut buffer = unsafe { build_acl(aces)? };
     let code = unsafe {
-        SetNamedSecurityInfoW(
-            to_wide(path).as_ptr(),
+        SetSecurityInfo(
+            file.as_raw_handle() as _,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | info,
             std::ptr::null_mut(),
@@ -206,56 +214,135 @@ unsafe fn write_dacl(path: &Path, aces: &[Vec<u8>], info: u32) -> Result<()> {
         )
     };
     if code != ERROR_SUCCESS {
-        return Err(anyhow!("SetNamedSecurityInfoW failed: {code}"));
+        return Err(anyhow!("SetSecurityInfo failed: {code}"));
     }
     Ok(())
 }
 
-/// What every saved ACE list starts with. A file without it was not written
-/// whole by this code and is never put back.
-const MAGIC: &[u8] = b"roomwrap-carve-1\n";
+/// Whether `ace` is well formed: its size is its length, and an allow or
+/// deny ACE holds a valid SID that fits in it.
+fn valid_ace(ace: &[u8]) -> bool {
+    let header = std::mem::size_of::<ACE_HEADER>();
+    if ace.len() < header || u16::from_le_bytes([ace[2], ace[3]]) as usize != ace.len() {
+        return false;
+    }
+    if ace[0] != ACCESS_ALLOWED_ACE_TYPE && ace[0] != ACCESS_DENIED_ACE_TYPE {
+        return true;
+    }
+    let start = header + 4;
+    // A SID is at least 8 bytes: revision, count, authority.
+    if ace.len() < start + 8 {
+        return false;
+    }
+    let count = ace[start + 1] as usize;
+    ace.len() >= start + 8 + 4 * count && ace[start] == 1
+}
 
-/// Serialize ACEs as a marked, length-prefixed list.
-fn encode(aces: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
+/// What a saved state starts with. A file without it was not written whole
+/// by this code and is never put back.
+const MAGIC: &[u8] = b"roomwrap-carve-2\n";
+
+/// What a cut path had before the first run cut it, and what the runs wrote
+/// on it since.
+#[derive(Debug, PartialEq)]
+struct State {
+    /// The object the state is for.
+    id: Id,
+    /// Whether its DACL was protected.
+    protected: bool,
+    /// Its explicit ACEs.
+    saved: Vec<Vec<u8>>,
+    /// The ACEs the runs last wrote, so changes made meanwhile by someone
+    /// else can be told apart and kept.
+    written: Vec<Vec<u8>>,
+}
+
+fn encode_list(out: &mut Vec<u8>, aces: &[Vec<u8>]) {
+    out.extend_from_slice(&(aces.len() as u32).to_le_bytes());
     for ace in aces {
         out.extend_from_slice(&(ace.len() as u16).to_le_bytes());
         out.extend_from_slice(ace);
     }
-    out
 }
 
-fn decode(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let mut bytes = bytes
-        .strip_prefix(MAGIC)
-        .ok_or_else(|| anyhow!("not a saved ACE list"))?;
-    let mut out = Vec::new();
-    while !bytes.is_empty() {
-        if bytes.len() < 2 {
-            return Err(anyhow!("truncated ACE list"));
+fn decode_list(bytes: &mut &[u8]) -> Result<Vec<Vec<u8>>> {
+    fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+        if bytes.len() < n {
+            return Err(anyhow!("truncated state"));
         }
-        let len = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
-        let ace = bytes
-            .get(2..2 + len)
-            .ok_or_else(|| anyhow!("truncated ACE list"))?;
+        let (head, rest) = bytes.split_at(n);
+        *bytes = rest;
+        Ok(head)
+    }
+    let count = u32::from_le_bytes(take(bytes, 4)?.try_into()?) as usize;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let len = u16::from_le_bytes(take(bytes, 2)?.try_into()?) as usize;
+        let ace = take(bytes, len)?;
+        if !valid_ace(ace) {
+            return Err(anyhow!("malformed ACE in state"));
+        }
         out.push(ace.to_vec());
-        bytes = &bytes[2 + len..];
     }
     Ok(out)
 }
 
-/// Where shared cut state lives.
-fn state_root() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("roomwrap")
-        .join("carves")
+impl State {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = MAGIC.to_vec();
+        out.extend_from_slice(&self.id);
+        out.push(u8::from(self.protected));
+        encode_list(&mut out, &self.saved);
+        encode_list(&mut out, &self.written);
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut bytes = bytes
+            .strip_prefix(MAGIC)
+            .ok_or_else(|| anyhow!("not a saved cut"))?;
+        if bytes.len() < 25 {
+            return Err(anyhow!("truncated state"));
+        }
+        let id: Id = bytes[..24].try_into()?;
+        let protected = match bytes[24] {
+            0 => false,
+            1 => true,
+            _ => return Err(anyhow!("malformed state")),
+        };
+        bytes = &bytes[25..];
+        let saved = decode_list(&mut bytes)?;
+        let written = decode_list(&mut bytes)?;
+        if !bytes.is_empty() {
+            return Err(anyhow!("trailing bytes in state"));
+        }
+        Ok(Self {
+            id,
+            protected,
+            saved,
+            written,
+        })
+    }
+
+    fn read(dir: &Path) -> Result<Self> {
+        Self::decode(&std::fs::read(dir.join("state"))?)
+    }
+
+    fn write(&self, dir: &Path) -> Result<()> {
+        write_whole(&dir.join("state"), &self.encode())
+    }
 }
 
-fn state_dir(path: &Path) -> PathBuf {
+/// Where shared cut state lives.
+fn state_root() -> PathBuf {
+    super::state_dir().join("carves")
+}
+
+/// The state of the cut on one object at one path.
+fn state_dir(path: &Path, id: &Id) -> PathBuf {
     use sha2::Digest;
-    let digest = sha2::Sha256::digest(crate::policy::path_key(path).as_bytes());
+    let key = format!("{}#{}", crate::policy::path_key(path), object::hex(id));
+    let digest = sha2::Sha256::digest(key.as_bytes());
     let name: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
     state_root().join(name)
 }
@@ -345,14 +432,18 @@ fn holder_alive(name: &str) -> bool {
     holds(time, look(pid))
 }
 
-/// The holders of a cut that are still running; files of the others are
-/// removed.
-fn live_holders(dir: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
+/// The holders of a cut that may still be running; files of the others are
+/// removed. An error reading the folder is returned, never taken for an
+/// empty one.
+fn live_holders(dir: &Path) -> Result<Vec<String>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
     };
     let mut live = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with("holder-") {
             continue;
@@ -363,7 +454,7 @@ fn live_holders(dir: &Path) -> Vec<String> {
             let _ = std::fs::remove_file(entry.path());
         }
     }
-    live
+    Ok(live)
 }
 
 /// One lock for every cut by this user, held while a cut is taken or let go:
@@ -399,36 +490,83 @@ fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Put `path` back from the saved state in `dir` and forget the state.
+/// Open the object at `path` to change its DACL, if it is still the one with
+/// `id`.
+fn open_same(path: &Path, id: &Id) -> Result<Option<File>> {
+    let file = match object::open(path, READ_CONTROL | WRITE_DAC, true) {
+        Ok(file) => file,
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    Ok((object::id(&file)? == *id).then_some(file))
+}
+
+/// `now` without the ACEs in `written`, each taken out once.
+fn added_since(now: &[Vec<u8>], written: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut left: Vec<&Vec<u8>> = written.iter().collect();
+    let mut out = Vec::new();
+    for ace in now {
+        match left.iter().position(|w| *w == ace) {
+            Some(i) => {
+                left.remove(i);
+            }
+            None => out.push(ace.clone()),
+        }
+    }
+    out
+}
+
+/// Put the object `id` at `path` back from the saved state in `dir`, and
+/// forget the state.
 ///
-/// A saved list that can't be read is never written over the path: the path
-/// inherits again and keeps the ACEs it has now, which hold its own ones
-/// (the copies of what it inherited only repeat what comes from above). A
-/// path that is gone needs nothing put back.
-fn put_back(path: &Path, dir: &Path) -> Result<()> {
-    if std::fs::symlink_metadata(path).is_err() {
+/// The object gets back its own explicit ACEs, plus any ACE someone else
+/// added while it was cut, and inherits again unless it was protected. A
+/// state that can't be read is never written over the object: it inherits
+/// again and keeps the ACEs it has now, which hold its own ones (the copies
+/// of what it inherited only repeat what comes from above). An object that
+/// is gone, or is no longer at the path, can't be put back here.
+fn put_back(path: &Path, id: &Id, dir: &Path) -> Result<()> {
+    let Some(file) = open_same(path, id)? else {
+        eprintln!(
+            "roomwrap: warning: {} is gone or was replaced since it was cut; \
+             its saved ACEs are dropped",
+            path.display()
+        );
         let _ = std::fs::remove_dir_all(dir);
         return Ok(());
-    }
-    let saved = std::fs::read(dir.join("explicit"))
-        .map_err(anyhow::Error::from)
-        .and_then(|bytes| decode(&bytes));
-    let aces = match saved {
-        Ok(aces) => aces,
+    };
+    let (dacl, _) = unsafe { read_dacl(&file)? };
+    let now: Vec<Vec<u8>> = unsafe { aces(dacl.acl)? }
+        .into_iter()
+        .filter(|ace| flags(ace) & INHERITED_ACE == 0)
+        .collect();
+    let (aces, protected) = match State::read(dir) {
+        Ok(state) if state.id == *id => {
+            let mut aces = state.saved;
+            aces.extend(added_since(&now, &state.written));
+            (aces, state.protected)
+        }
+        Ok(_) => return Err(anyhow!("the saved cut is for another object")),
         Err(e) => {
             eprintln!(
                 "roomwrap: warning: the saved ACEs of {} could not be read ({e:#}); \
                  it inherits again and keeps the ACEs it has now",
                 path.display()
             );
-            let (dacl, _) = unsafe { read_dacl(path)? };
-            unsafe { aces(dacl.acl)? }
-                .into_iter()
-                .filter(|ace| flags(ace) & INHERITED_ACE == 0)
-                .collect()
+            (now, false)
         }
     };
-    unsafe { write_dacl(path, &aces, UNPROTECTED_DACL_SECURITY_INFORMATION)? };
+    let info = if protected {
+        PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        UNPROTECTED_DACL_SECURITY_INFORMATION
+    };
+    unsafe { write_dacl(&file, &aces, info)? };
     let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }
@@ -453,67 +591,78 @@ unsafe fn cut(all: &[Vec<u8>], sids: &[*mut c_void]) -> Vec<Vec<u8>> {
     kept
 }
 
-/// Stop `path` from inheriting ACEs for `sids` until the returned carve is
-/// restored. Returns `None` when it inherits none of them.
+/// Take every ACE for `sids` off the object `id` at `path`, inherited or
+/// not, until the returned carve is restored. Returns `None` when it has none
+/// of them.
 ///
 /// # Safety
 /// Every pointer in `sids` must point to a valid SID.
-pub unsafe fn carve(path: &Path, sids: &[*mut c_void]) -> Result<Option<Carve>> {
+pub unsafe fn carve(path: &Path, id: &Id, sids: &[*mut c_void]) -> Result<Option<Carve>> {
     let _lock = Lock::take()?;
-    let dir = state_dir(path);
-    let held = dir.join("explicit").exists();
-    if held && live_holders(&dir).is_empty() {
+    let dir = state_dir(path, id);
+    let file = open_same(path, id)?.ok_or_else(|| anyhow!("changed while setting up"))?;
+    if dir.join("state").exists() && live_holders(&dir)?.is_empty() {
         // Left by runs that were killed: put the path back first.
-        put_back(path, &dir)?;
+        put_back(path, id, &dir)?;
     }
-    // A run that died before saving its list may have left a part.
-    let _ = std::fs::remove_file(dir.join("explicit.new"));
-    let (dacl, protected) = unsafe { read_dacl(path)? };
+    // A run that died before saving its state may have left a part.
+    let _ = std::fs::remove_file(dir.join("state.new"));
+    let (dacl, protected) = unsafe { read_dacl(&file)? };
+    if dacl.acl.is_null() {
+        return Err(anyhow!(
+            "it has no DACL, so anyone may open it, a container included"
+        ));
+    }
     let all = unsafe { aces(dacl.acl)? };
-    let first = !dir.join("explicit").exists();
-    if !first {
-        // Another run holds the cut: take out this run's capabilities too.
-        // Should the path inherit again meanwhile (changed by hand), cut it
-        // again.
-        let kept = unsafe { cut(&all, sids) };
-        if kept != all || !protected {
-            unsafe { write_dacl(path, &kept, PROTECTED_DACL_SECURITY_INFORMATION)? };
+    let kept = unsafe { cut(&all, sids) };
+    match State::read(&dir) {
+        Ok(mut state) => {
+            // Another run holds the cut: take out this run's capabilities
+            // too. Should the path inherit again meanwhile (changed by hand),
+            // cut it again.
+            if kept != all || !protected {
+                unsafe { write_dacl(&file, &kept, PROTECTED_DACL_SECURITY_INFORMATION)? };
+                state.written = kept;
+                state.write(&dir)?;
+            }
         }
-    } else {
-        if protected {
-            // Protected by its owner: nothing reaches the path from above.
-            return Ok(None);
+        Err(_) if !dir.join("state").exists() => {
+            if !all.iter().any(|ace| unsafe { is_for(ace, sids) }) {
+                // Nothing on it lets this run in.
+                return Ok(None);
+            }
+            std::fs::create_dir_all(&dir)?;
+            // Saved whole before the DACL changes, so a cut always has it.
+            let state = State {
+                id: *id,
+                protected,
+                saved: all
+                    .iter()
+                    .filter(|ace| flags(ace) & INHERITED_ACE == 0)
+                    .cloned()
+                    .collect(),
+                written: kept.clone(),
+            };
+            state.write(&dir)?;
+            if let Err(e) = unsafe { write_dacl(&file, &kept, PROTECTED_DACL_SECURITY_INFORMATION) }
+            {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(e);
+            }
         }
-        if !all
-            .iter()
-            .any(|ace| flags(ace) & INHERITED_ACE != 0 && unsafe { is_for(ace, sids) })
-        {
-            return Ok(None);
-        }
-        let explicit: Vec<Vec<u8>> = all
-            .iter()
-            .filter(|ace| flags(ace) & INHERITED_ACE == 0)
-            .cloned()
-            .collect();
-        std::fs::create_dir_all(&dir)?;
-        // Saved whole before the DACL changes, so a cut always has its list.
-        write_whole(&dir.join("explicit"), &encode(&explicit))?;
-        let kept = unsafe { cut(&all, sids) };
-        if let Err(e) = unsafe { write_dacl(path, &kept, PROTECTED_DACL_SECURITY_INFORMATION) } {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(e);
-        }
+        Err(e) => return Err(e.context("read the saved cut")),
     }
     let holder = holder_name();
     if let Err(e) = std::fs::write(dir.join(&holder), b"") {
         // Without its file the hold would not count: let go at once.
-        if live_holders(&dir).is_empty() {
-            put_back(path, &dir)?;
+        if live_holders(&dir)?.is_empty() {
+            put_back(path, id, &dir)?;
         }
         return Err(e.into());
     }
     Ok(Some(Carve {
         path: path.to_path_buf(),
+        id: *id,
         dir,
         holder,
     }))
@@ -525,14 +674,15 @@ impl Carve {
     }
 
     /// Let go of the cut. The last run to let go gives the path back its own
-    /// explicit ACEs and lets it inherit again.
+    /// explicit ACEs and lets it inherit again. If the other holders can't be
+    /// listed, the cut stays.
     pub fn restore(&self) -> Result<()> {
         let _lock = Lock::take()?;
         let _ = std::fs::remove_file(self.dir.join(&self.holder));
-        if !self.dir.join("explicit").exists() || !live_holders(&self.dir).is_empty() {
+        if !self.dir.join("state").exists() || !live_holders(&self.dir)?.is_empty() {
             return Ok(());
         }
-        put_back(&self.path, &self.dir)
+        put_back(&self.path, &self.id, &self.dir)
     }
 }
 
@@ -540,17 +690,43 @@ impl Carve {
 mod tests {
     use super::*;
 
+    /// An allow ACE for Everyone (S-1-1-0) with `mask`.
+    fn ace(mask: u8) -> Vec<u8> {
+        let mut ace = vec![ACCESS_ALLOWED_ACE_TYPE, 0, 20, 0, mask, 0, 0, 0];
+        ace.extend_from_slice(&[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+        ace
+    }
+
     #[test]
-    fn ace_lists_round_trip() {
-        let aces = vec![vec![0u8, 1, 2, 3], vec![], vec![9u8; 300]];
-        assert_eq!(decode(&encode(&aces)).unwrap(), aces);
-        assert_eq!(decode(&encode(&[])).unwrap(), Vec::<Vec<u8>>::new());
-        let mut cut_short = encode(&aces);
+    fn states_round_trip_and_refuse_what_was_not_written_whole() {
+        let state = State {
+            id: [7; 24],
+            protected: true,
+            saved: vec![ace(1), ace(2)],
+            written: vec![ace(3)],
+        };
+        assert_eq!(State::decode(&state.encode()).unwrap(), state);
+        let mut cut_short = state.encode();
         cut_short.truncate(cut_short.len() - 1);
-        assert!(decode(&cut_short).is_err());
+        assert!(State::decode(&cut_short).is_err());
         // An empty or unmarked file is not an empty list.
-        assert!(decode(&[]).is_err());
-        assert!(decode(&[5, 0, 1]).is_err());
+        assert!(State::decode(&[]).is_err());
+        assert!(State::decode(&[5, 0, 1]).is_err());
+        // Nor is one with an ACE that doesn't hold together.
+        let mut bad = ace(1);
+        bad[2] = 40;
+        let broken = State {
+            saved: vec![bad],
+            ..state
+        };
+        assert!(State::decode(&broken.encode()).is_err());
+    }
+
+    #[test]
+    fn aces_added_meanwhile_are_kept() {
+        let written = vec![ace(1), ace(2), ace(2)];
+        let now = vec![ace(1), ace(2), ace(9), ace(2), ace(2)];
+        assert_eq!(added_since(&now, &written), vec![ace(9), ace(2)]);
     }
 
     #[test]

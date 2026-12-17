@@ -134,8 +134,9 @@ impl Sid {
         })
     }
 
-    /// The SID of the app container `name`, creating its profile if needed.
-    pub(crate) fn container(name: &str) -> Result<Self, Error> {
+    /// Create the profile of a new app container `name` and return its SID.
+    /// A profile already there is someone else's: `Ok(None)`.
+    pub(crate) fn new_container(name: &str) -> Result<Option<Self>, Error> {
         let wide = to_wide(name);
         let description = to_wide("roomwrap sandbox");
         let mut ptr: PSID = std::ptr::null_mut();
@@ -150,23 +151,17 @@ impl Sid {
             )
         };
         if hr == HR_ALREADY_EXISTS {
-            let hr = unsafe { DeriveAppContainerSidFromAppContainerName(wide.as_ptr(), &mut ptr) };
-            if hr < 0 {
-                return Err(Error::Setup(format!(
-                    "app container {name}: {}",
-                    hresult(hr)
-                )));
-            }
+            return Ok(None);
         } else if hr < 0 {
             return Err(Error::Setup(format!(
                 "create app container {name}: {}",
                 hresult(hr)
             )));
         }
-        Ok(Self {
+        Ok(Some(Self {
             ptr,
             free: Free::Sid,
-        })
+        }))
     }
 }
 
