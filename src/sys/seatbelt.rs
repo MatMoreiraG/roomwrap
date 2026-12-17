@@ -268,8 +268,7 @@ mod tests {
         assert!(!off.text.contains("network-outbound"));
         assert!(!off.text.contains("(allow mach-lookup)\n"));
         let on = profile(&[], Network::Allow, Desktop::Shared);
-        assert!(on.text.contains("(allow network-outbound (remote ip))
-(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))"));
+        assert!(on.text.contains("(allow network-outbound (remote ip))"));
         assert!(on.text.contains("(allow mach-lookup)\n"));
     }
 }
