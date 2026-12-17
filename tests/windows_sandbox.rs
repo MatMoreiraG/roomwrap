@@ -321,16 +321,23 @@ fn hides_a_path_inside_a_bind() {
 
 /// Whether `path`'s DACL is cut off from inheritance, as the host sees it.
 fn inheritance_cut(path: &Path) -> bool {
+    // Windows PowerShell can't load its own Security module with PowerShell 7's module path,
+    // which a pwsh CI step passes down.
     let out = Command::new("powershell.exe")
         .args(["-NoProfile", "-Command"])
         .arg(format!(
             "(Get-Acl -LiteralPath '{}').AreAccessRulesProtected",
             path.display()
         ))
+        .env_remove("PSModulePath")
         .output()
         .expect("run powershell");
     show("Get-Acl", &out);
-    stdout(&out).trim() == "True"
+    match stdout(&out).trim() {
+        "True" => true,
+        "False" => false,
+        other => panic!("Get-Acl gave {other:?}"),
+    }
 }
 
 /// Two runs hide the same path; the first ends while the second still runs.
