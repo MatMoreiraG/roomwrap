@@ -89,6 +89,9 @@ const BASE: &str = r#"(version 1)
 const NETWORK: &str = r#"
 (allow system-socket)
 (allow network-outbound (remote ip))
+(allow network-outbound
+  (control-name "com.apple.netsrc")
+  (control-name "com.apple.network.statistics"))
 (allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
 (allow network-inbound (local ip))
 (allow network-bind (local ip))
@@ -99,6 +102,8 @@ const NETWORK: &str = r#"
   (global-name "com.apple.networkd")
   (global-name "com.apple.trustd")
   (global-name "com.apple.trustd.agent")
+  (global-name "com.apple.TrustEvaluationAgent")
+  (global-name "com.apple.SystemConfiguration.SCNetworkReachability")
   (global-name "com.apple.ocspd"))
 "#;
 
