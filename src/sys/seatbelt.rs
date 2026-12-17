@@ -73,8 +73,10 @@ const BASE: &str = r#"(version 1)
 (allow file-read*
   (literal "/dev/random")
   (literal "/dev/urandom"))
+; dyld opens the root folder itself at start; that shows the names at the
+; top of the disk, nothing below them.
+(allow file-read* (literal "/"))
 (allow file-read-metadata
-  (literal "/")
   (literal "/dev")
   (literal "/etc")
   (literal "/tmp")

@@ -60,9 +60,8 @@ jobs:
           set +e
           cargo build
           target/debug/roomwrap -- /bin/echo probe; echo "exit $?"
-          target/debug/roomwrap --bind / / -- /bin/echo probe-all; echo "exit $?"
           sleep 2
-          log show --last 10m --style compact --predicate 'sender == "Sandbox" OR eventMessage CONTAINS "Sandbox:"' | tail -150
+          log show --last 10m --style compact --predicate 'eventMessage CONTAINS "Sandbox:"' | grep -v -E 'Sandbox: [A-Za-z]+d\(' | tail -150
           ls -t ~/Library/Logs/DiagnosticReports | head -3
           f=$(ls -t ~/Library/Logs/DiagnosticReports/*.ips 2>/dev/null | head -1); [ -n "$f" ] && head -c 4000 "$f"
       - run: cargo build --release
