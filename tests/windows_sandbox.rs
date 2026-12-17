@@ -319,6 +319,68 @@ fn hides_a_path_inside_a_bind() {
     assert_eq!(fs::read_to_string(&key).unwrap(), "secret-content");
 }
 
+/// Whether `path`'s DACL is cut off from inheritance, as the host sees it.
+fn inheritance_cut(path: &Path) -> bool {
+    // Windows PowerShell can't load its own Security module with PowerShell 7's module path,
+    // which a pwsh CI step passes down.
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command"])
+        .arg(format!(
+            "(Get-Acl -LiteralPath '{}').AreAccessRulesProtected",
+            path.display()
+        ))
+        .env_remove("PSModulePath")
+        .output()
+        .expect("run powershell");
+    show("Get-Acl", &out);
+    match stdout(&out).trim() {
+        "True" => true,
+        "False" => false,
+        other => panic!("Get-Acl gave {other:?}"),
+    }
+}
+
+/// Two runs hide the same path; the first ends while the second still runs.
+/// The second must stay cut off until it ends, and only then does the path
+/// inherit again.
+#[test]
+fn a_hidden_path_stays_hidden_until_the_last_run_ends() {
+    let fx = Fixture::new("shared-hide");
+    let key = fx.path("work/secret/key.txt");
+    let spawn = |script: String| {
+        let mut rw = fx.roomwrap();
+        rw.args(["--", "powershell.exe", "-NoProfile", "-Command"])
+            .arg(script)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        rw.spawn().expect("run roomwrap")
+    };
+    let first = spawn("Start-Sleep -Seconds 2".to_string());
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    let second = spawn(format!(
+        "Start-Sleep -Seconds 5; Get-Content -LiteralPath '{}'",
+        key.display()
+    ));
+    let first = first.wait_with_output().unwrap();
+    show("first", &first);
+    assert!(first.status.success());
+    assert!(
+        inheritance_cut(&fx.path("work/secret")),
+        "the first run put the path back early"
+    );
+    let second = second.wait_with_output().unwrap();
+    show("second", &second);
+    assert!(
+        !stdout(&second).contains("secret-content"),
+        "the second run read the hidden file after the first one ended"
+    );
+    assert!(
+        !inheritance_cut(&fx.path("work/secret")),
+        "the path did not inherit again after the last run"
+    );
+    assert_eq!(fs::read_to_string(&key).unwrap(), "secret-content");
+}
+
 #[test]
 fn refuses_writes_and_deletes_outside_binds() {
     let fx = Fixture::new("write-outside");
