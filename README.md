@@ -53,8 +53,11 @@ roomwrap --bind ~/work/repo ~/work/repo \
 
 Neither Windows nor macOS has a mount namespace, so roomwrap cannot show a
 path somewhere else or build a new tree: **SRC and DEST must be the same path**, and the command
-sees each path where it really is. Rules on deeper paths win over the paths
-above them, and for the same path the last rule wins.
+sees each path where it really is. Rules apply in order, like bwrap's
+mounts: a rule covers what earlier rules said about the same path and
+everything under it, and a later rule on a deeper path wins there. So
+`--tmpfs ~/.ssh` after `--ro-bind ~/.ssh/config` hides the config too, and
+`--ro-bind ~/code/app/.git` after `--bind ~/code` keeps `.git` read-only.
 
 | bwrap option | Windows | macOS |
 |---|---|---|
@@ -77,7 +80,7 @@ above them, and for the same path the last rule wins.
 | `--cap-drop CAP` | Accepted: the container holds no privileges | Accepted: the sandbox holds no privileges |
 | `--disable-userns`, `--assert-userns-disabled`, `--level-prefix` | Accepted, no effect | Same |
 | `--proc DEST`, `--dev DEST`, `--mqueue DEST` | Accepted with a warning, nothing mounted | Same |
-| `--new-session` | Accepted with a warning: the command shares roomwrap's console | Same, with the terminal |
+| `--new-session` | Accepted with a warning: the command shares roomwrap's console | Always on when the input is not a terminal; in a terminal, accepted with a warning |
 | `--as-pid-1`, `--hostname NAME`, `--argv0 VALUE` | Accepted with a warning, no effect | Same |
 | `--exec-label`, `--file-label`, `--perms`, `--size` | Accepted with a warning, no effect | Same |
 | `--cap-add CAP` | **Refused**: no privileges to add | Same |
@@ -178,11 +181,16 @@ On macOS:
 
 - Each run gets a **Seatbelt profile** made from its rules and denying
   everything else, applied to the command between fork and exec, the way
-  `sandbox-exec -p` does. Each read or read-write rule allows its subtree
-  minus the deeper rules inside it, so a `--tmpfs` or `--ro-bind` inside a
-  `--bind` holds whatever order the profile is read in. Paths go in as
-  profile parameters, never as profile text. Nothing is written to disk, so
-  runs at the same time never touch each other.
+  `sandbox-exec -p` does. Rule paths are resolved first, through symlinks
+  and to the spelling on disk (Seatbelt compares names, so `~/SECRET` must
+  hide `~/secret`). Rules that later rules cover are dropped, then each read
+  or read-write rule allows its subtree minus the deeper rules inside it.
+  Paths go in as profile parameters, never as profile text. Nothing is
+  written to disk, so runs at the same time never touch each other.
+- Seatbelt checks names, not files, so a writable folder that holds a deeper
+  rule could otherwise be renamed to move a hidden path out from under its
+  rule. The bound folders themselves, and every writable folder above a
+  deeper rule, cannot be renamed or deleted; what is in them still can.
 - macOS' own folders are readable, and so are the list of folders at the
   top of the disk and the names (not the contents) of the folders above each
   readable path, so programs can find their way to it.
@@ -191,9 +199,12 @@ On macOS:
   with the network on. No window server, no pasteboard, no Keychain.
 - Each run gets a **temp folder of its own** in `TMPDIR`, `TMP` and `TEMP`,
   deleted after the run.
-- When roomwrap's input is not a terminal, the command gets a **process group
-  of its own**, killed when the command exits, when roomwrap is stopped or
-  when roomwrap's parent dies.
+- When roomwrap's input is not a terminal, the command gets a **session of
+  its own**, so it has no terminal to type into, and its process group is
+  killed when the command exits, when roomwrap is stopped or when roomwrap's
+  parent dies.
+- Files roomwrap's caller left open are closed for the command, so it can't
+  use what it could not open itself.
 
 Some low-level helpers come from OpenAI Codex's Windows sandbox; see
 [UPSTREAM.md](UPSTREAM.md).
@@ -242,6 +253,14 @@ On macOS:
 - **In a terminal, what the command leaves running is not killed.** The
   command stays in the terminal's process group so it can read the terminal;
   with input from a pipe or file, leftovers are killed.
+- **A hard link made before the run reaches a hidden file.** Seatbelt checks
+  the name a file is opened by, so if a hidden file already has a second name
+  in a bound folder, the command can open it there. bubblewrap's mounts work
+  the same way. roomwrap warns when it finds such a file under a hidden path;
+  the command itself cannot make new links to hidden files.
+- **Folders above a deeper rule can't be renamed or deleted** during the run
+  (see How it works), unlike with bwrap.
+- **Paths must be valid UTF-8**; others are refused (APFS rejects them anyway).
 - **A path you did not bind gives "Operation not permitted", not "No such
   file".** Most programs treat both as a missing file, but a few stop: git
   does when it may not read `~/.gitconfig`, so bind the home read-only or

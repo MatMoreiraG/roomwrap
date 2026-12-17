@@ -294,6 +294,30 @@ pub(crate) fn path_key(path: &Path) -> String {
     key.to_lowercase()
 }
 
+/// Drop the rules a later rule covers, as a later bubblewrap mount covers
+/// what was mounted below it earlier: a rule is dropped when a rule after it
+/// is on the same path or one above it (`covers(later, earlier)`). What is
+/// left never depends on order again: a deeper rule always came after the
+/// rules above it, so the deepest rule covering a path is the one that
+/// applies there.
+pub(crate) fn drop_covered<P: AsRef<Path>>(
+    rules: Vec<(P, Access)>,
+    covers: impl Fn(&Path, &Path) -> bool,
+) -> Vec<(P, Access)> {
+    let keep: Vec<bool> = (0..rules.len())
+        .map(|i| {
+            !rules[i + 1..]
+                .iter()
+                .any(|(later, _)| covers(later.as_ref(), rules[i].0.as_ref()))
+        })
+        .collect();
+    rules
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(rule, keep)| keep.then_some(rule))
+        .collect()
+}
+
 /// Capability name for one grant, derived from the profile, the kind of
 /// grant and the path key. Windows turns the name into a capability SID
 /// (`S-1-15-3-1024-...`). The same inputs always give the same capability,
@@ -317,6 +341,31 @@ pub(crate) fn capability_name(profile: &str, kind: CapKind, key: &str) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_later_rule_covers_what_is_under_it() {
+        let covers = |root: &Path, path: &Path| path.starts_with(root);
+        let rules = vec![
+            ("/a", Access::ReadWrite),
+            ("/a/b/c", Access::ReadOnly),
+            ("/a/b", Access::Hidden),
+            ("/a/b/d", Access::ReadOnly),
+            ("/x/y", Access::ReadOnly),
+            ("/x/y", Access::Hidden),
+        ];
+        let kept: Vec<(&str, Access)> = drop_covered(rules, |l, e| covers(l, e))
+            .into_iter()
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                ("/a", Access::ReadWrite),
+                ("/a/b", Access::Hidden),
+                ("/a/b/d", Access::ReadOnly),
+                ("/x/y", Access::Hidden),
+            ]
+        );
+    }
 
     #[test]
     fn path_key_normalizes_windows_spellings() {

@@ -364,3 +364,178 @@ fn refuses_a_missing_bind_and_a_moved_one() {
     let out = sh(rw, "true");
     assert_eq!(out.status.code(), Some(125));
 }
+
+/// roomwrap with `work` read-write and `extra` rules after it, running in `work`.
+fn in_work(fx: &Fixture, extra: &[(&str, &str)]) -> Command {
+    let mut cmd = Command::new(ROOMWRAP);
+    let work = fx.path("work");
+    cmd.arg("--bind").arg(&work).arg(&work);
+    for (flag, rel) in extra {
+        let p = fx.path(rel);
+        if *flag == "--tmpfs" {
+            cmd.arg(flag).arg(&p);
+        } else {
+            cmd.arg(flag).arg(&p).arg(&p);
+        }
+    }
+    cmd.arg("--chdir").arg(&work);
+    cmd
+}
+
+#[test]
+fn folders_above_a_hidden_path_cannot_be_moved() {
+    let fx = Fixture::new("move");
+    fs::create_dir_all(fx.path("work/deep/inner/hidden")).unwrap();
+    fs::write(fx.path("work/deep/inner/hidden/key.txt"), "secret-content").unwrap();
+    let rw = || in_work(&fx, &[("--tmpfs", "work/deep/inner/hidden")]);
+    for script in [
+        "mv deep moved",
+        "mv deep/inner deep/other",
+        "mv deep/inner/hidden deep/inner/shown",
+        "rm -rf deep",
+    ] {
+        let out = sh(rw(), script);
+        assert!(!out.status.success(), "{script} went through");
+    }
+    assert!(fx.path("work/deep/inner/hidden/key.txt").exists());
+    // What is in those folders can still change.
+    let out = sh(
+        rw(),
+        "echo x > deep/new && rm deep/new && cat deep/inner/hidden/key.txt",
+    );
+    assert_denied(&out);
+    assert!(!stdout(&out).contains("secret-content"));
+    assert!(!fx.path("work/deep/new").exists());
+}
+
+#[test]
+fn a_hidden_file_cannot_be_linked_into_view() {
+    let fx = Fixture::new("link");
+    let out = sh(fx.roomwrap(), "ln secret/key.txt stolen; cat stolen");
+    assert!(!stdout(&out).contains("secret-content"));
+    assert!(!fx.path("work/stolen").exists());
+    let out = sh(fx.roomwrap(), "ln -s secret/key.txt soft; cat soft");
+    assert!(!stdout(&out).contains("secret-content"));
+}
+
+#[test]
+fn a_later_hide_covers_a_deeper_bind_before_it() {
+    let fx = Fixture::new("order");
+    fs::create_dir_all(fx.path("work/secret/sub")).unwrap();
+    fs::write(fx.path("work/secret/sub/k.txt"), "secret-content").unwrap();
+    std::os::unix::fs::symlink(fx.path("work/secret/sub"), fx.path("work/link")).unwrap();
+    for bind in ["work/secret/sub", "work/link"] {
+        let rw = in_work(&fx, &[("--ro-bind", bind), ("--tmpfs", "work/secret")]);
+        let out = sh(rw, "cat secret/sub/k.txt");
+        assert_denied(&out);
+        assert!(!stdout(&out).contains("secret-content"));
+    }
+    // Like bubblewrap, a bind after the hide shows through it.
+    let rw = in_work(
+        &fx,
+        &[("--tmpfs", "work/secret"), ("--ro-bind", "work/secret/sub")],
+    );
+    let out = sh(rw, "cat secret/sub/k.txt; cat secret/key.txt");
+    assert_eq!(stdout(&out), "secret-content");
+    assert_denied(&out);
+}
+
+#[test]
+fn a_hide_spelled_in_other_case_still_hides() {
+    let fx = Fixture::new("case");
+    let rw = in_work(&fx, &[("--tmpfs", "work/SECRET")]);
+    let out = sh(rw, "cat secret/key.txt");
+    assert_denied(&out);
+    assert!(!stdout(&out).contains("secret-content"));
+}
+
+#[test]
+fn files_the_caller_left_open_are_closed() {
+    let fx = Fixture::new("fds");
+    let script = format!(
+        "exec 3< {} 4> {}; exec {} --bind {w} {w} --chdir {w} -- /bin/sh -c 'cat <&3; echo leaked >&4'",
+        quoted(&fx.path("outside/existing.txt")),
+        quoted(&fx.path("outside/written.txt")),
+        quoted(Path::new(ROOMWRAP)),
+        w = quoted(&fx.path("work")),
+    );
+    let out = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&script)
+        .output()
+        .unwrap();
+    show("open files", &out);
+    assert!(!stdout(&out).contains("outside-content"));
+    assert_eq!(
+        fs::read_to_string(fx.path("outside/written.txt")).unwrap(),
+        ""
+    );
+}
+
+#[test]
+fn the_command_gets_its_own_session_without_a_terminal() {
+    let mut rw = Command::new(ROOMWRAP);
+    rw.args(["--", "/bin/sh", "-c", "echo $$; exec sleep 10"]);
+    rw.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped());
+    let mut child = rw.spawn().unwrap();
+    let mut line = String::new();
+    use std::io::BufRead;
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let pid: i32 = line.trim().parse().unwrap();
+    // SAFETY: getsid only reads the process table.
+    let inner = unsafe { libc::getsid(pid) };
+    let ours = unsafe { libc::getsid(0) };
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(inner > 0);
+    assert_ne!(inner, ours, "the command shares the caller's session");
+}
+
+#[test]
+fn other_processes_arguments_and_environment_stay_private() {
+    let mut other = Command::new("/bin/sh");
+    other
+        .args(["-c", "exec sleep 30", "argument-secret-7"])
+        .env("ROOMWRAP_TEST_TOKEN", "environment-secret-7");
+    let mut other = other.spawn().unwrap();
+    let mut rw = Command::new(ROOMWRAP);
+    rw.arg("--unshare-pid");
+    let out = sh(rw, &format!("/bin/ps -E -ww -o command= -p {}", other.id()));
+    let _ = other.kill();
+    let _ = other.wait();
+    let text = stdout(&out);
+    assert!(!text.contains("environment-secret-7"), "{text}");
+}
+
+#[test]
+fn runs_side_by_side_keep_to_their_own_rules() {
+    let a = Fixture::new("side-a");
+    let b = Fixture::new("side-b");
+    let spawn = |fx: &Fixture, other: &Fixture| {
+        let mut cmd = fx.roomwrap();
+        cmd.args([
+            "--",
+            "/bin/sh",
+            "-c",
+            &format!(
+                "sleep 1; cat notes.txt; cat secret/key.txt; cat {}",
+                quoted(&other.path("work/notes.txt"))
+            ),
+        ]);
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let one = spawn(&a, &b);
+    let two = spawn(&b, &a);
+    for child in [one, two] {
+        let out = child.wait_with_output().unwrap();
+        show("side by side", &out);
+        assert_eq!(stdout(&out), "work-content");
+        assert_denied(&out);
+    }
+}

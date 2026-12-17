@@ -58,7 +58,7 @@ fn capability(profile: &str, kind: CapKind, path: &Path) -> Result<Sid, Error> {
 }
 
 /// Canonicalize the rules' paths, refusing missing paths and filesystem
-/// roots. For the same path the last rule wins.
+/// roots. A rule on the same path as a later one, or under it, is dropped.
 fn resolve_rules(policy: &Policy) -> Result<Vec<(PathBuf, Access)>, Error> {
     let mut out: Vec<(PathBuf, Access)> = Vec::new();
     for rule in &policy.rules {
@@ -70,9 +70,10 @@ fn resolve_rules(policy: &Policy) -> Result<Vec<(PathBuf, Access)>, Error> {
                 rule.path.display()
             )));
         }
-        out.retain(|(seen, _)| path_key(seen) != path_key(&canonical));
         out.push((canonical, rule.access));
     }
+    // A later rule wins over the ones it covers, as in bubblewrap.
+    let mut out = crate::policy::drop_covered(out, contains);
     // Shallow paths first, so inherited ACEs are in place before the deeper
     // rules add their own.
     out.sort_by_key(|(path, _)| path.components().count());

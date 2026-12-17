@@ -128,9 +128,49 @@ fn quote(text: &str) -> String {
     format!("{text:?}")
 }
 
+/// The access the deepest rule covering `path` gives.
+fn access_at(rules: &[(PathBuf, Access)], path: &Path) -> Option<Access> {
+    rules
+        .iter()
+        .filter(|(root, _)| path.starts_with(root))
+        .max_by_key(|(root, _)| root.components().count())
+        .map(|(_, access)| *access)
+}
+
+/// The folders the command may write in but must not rename, delete or
+/// replace: each writable folder a rule is on, and each writable folder
+/// above a deeper rule. Seatbelt checks names, so a hidden or read-only path
+/// moved out from under its name would be free; a mount point can't be
+/// moved either.
+pub(crate) fn write_locks(
+    rules: &[(PathBuf, Access)],
+    is_dir: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let mut locks: Vec<PathBuf> = Vec::new();
+    for (root, _) in rules {
+        let candidates = std::iter::once(root.as_path())
+            .filter(|path| is_dir(path))
+            .chain(root.ancestors().skip(1));
+        for path in candidates {
+            if access_at(rules, path) == Some(Access::ReadWrite)
+                && !locks.iter().any(|seen| seen == path)
+            {
+                locks.push(path.to_path_buf());
+            }
+        }
+    }
+    locks
+}
+
 /// Build the profile. `rules` are canonical, one per path, and say for each
 /// path what its subtree allows; a deeper rule wins over the ones above it.
-pub(crate) fn profile(rules: &[(PathBuf, Access)], network: Network, desktop: Desktop) -> Profile {
+/// `locked` are the folders from [`write_locks`].
+pub(crate) fn profile(
+    rules: &[(PathBuf, Access)],
+    locked: &[PathBuf],
+    network: Network,
+    desktop: Desktop,
+) -> Profile {
     let mut text = String::from(BASE);
     let mut params: Vec<(String, String)> = Vec::new();
     let mut param = |prefix: &str, path: &Path| -> String {
@@ -186,6 +226,14 @@ pub(crate) fn profile(rules: &[(PathBuf, Access)], network: Network, desktop: De
     if network == Network::Allow {
         text.push_str(NETWORK);
     }
+    // Last, so it wins over the allows above.
+    if !locked.is_empty() {
+        let literals: Vec<String> = locked
+            .iter()
+            .map(|dir| format!("(literal {})", param("LOCK", dir)))
+            .collect();
+        text.push_str(&format!("(deny file-write* {})\n", literals.join(" ")));
+    }
     if desktop == Desktop::Shared {
         text.push_str(SHARED_DESKTOP);
     }
@@ -217,6 +265,7 @@ mod tests {
                 ("/w/locked", Access::ReadOnly),
                 ("/w/secret", Access::Hidden),
             ]),
+            &[],
             Network::Deny,
             Desktop::Private,
         );
@@ -240,10 +289,35 @@ mod tests {
     }
 
     #[test]
+    fn folders_above_a_deeper_rule_cannot_be_moved() {
+        let r = rules(&[
+            ("/w", Access::ReadWrite),
+            ("/w/a/b/secret", Access::Hidden),
+            ("/w/c/ro.txt", Access::ReadOnly),
+            ("/r", Access::ReadOnly),
+            ("/r/deep", Access::Hidden),
+        ]);
+        let is_dir = |p: &Path| !p.to_string_lossy().ends_with(".txt");
+        let locks = write_locks(&r, is_dir);
+        let names: Vec<&str> = locks.iter().map(|p| p.to_str().unwrap()).collect();
+        for dir in ["/w", "/w/a", "/w/a/b", "/w/c"] {
+            assert!(names.contains(&dir), "{dir} in {names:?}");
+        }
+        // Not writable anyway, or not a folder.
+        for path in ["/r", "/", "/w/c/ro.txt", "/w/a/b/secret"] {
+            assert!(!names.contains(&path), "{path} in {names:?}");
+        }
+        let p = profile(&r, &locks, Network::Deny, Desktop::Private);
+        let last = p.text.lines().last().unwrap();
+        assert!(last.starts_with("(deny file-write* (literal"), "{last}");
+    }
+
+    #[test]
     fn paths_are_parameters_not_profile_text() {
         let odd = "/w/\") (allow default) (\"";
         let p = profile(
             &rules(&[(odd, Access::ReadWrite)]),
+            &[],
             Network::Deny,
             Desktop::Private,
         );
@@ -255,6 +329,7 @@ mod tests {
     fn only_the_folders_above_readable_paths_can_be_looked_up() {
         let p = profile(
             &rules(&[("/a/b/c", Access::ReadOnly), ("/x/y", Access::Hidden)]),
+            &[],
             Network::Deny,
             Desktop::Private,
         );
@@ -269,10 +344,10 @@ mod tests {
 
     #[test]
     fn network_and_desktop_are_off_unless_allowed() {
-        let off = profile(&[], Network::Deny, Desktop::Private);
+        let off = profile(&[], &[], Network::Deny, Desktop::Private);
         assert!(!off.text.contains("network-outbound"));
         assert!(!off.text.contains("(allow mach-lookup)\n"));
-        let on = profile(&[], Network::Allow, Desktop::Shared);
+        let on = profile(&[], &[], Network::Allow, Desktop::Shared);
         assert!(on.text.contains("(allow network-outbound (remote ip))"));
         assert!(on.text.contains("(allow mach-lookup)\n"));
     }
