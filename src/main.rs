@@ -48,7 +48,7 @@ bubblewrap options (SRC and DEST must be the same path; there is no remapping):
   --dev-bind[-try] SRC DEST   same as --bind
   --ro-bind SRC DEST       read SRC
   --ro-bind-try SRC DEST   same, skipped if SRC does not exist
-  --remount-ro DEST        make DEST read-only
+  --remount-ro DEST        make a writable DEST read-only
   --tmpfs DEST             make DEST inaccessible (its contents are hidden)
   --unshare-net            no network access
   --share-net              network access (default; undoes --unshare-net)
@@ -117,7 +117,6 @@ fn fallback(flag: &str) -> Option<(usize, Fallback)> {
         "--unshare-uts" => (0, Warn("no hostname namespace here")),
         "--unshare-cgroup" | "--unshare-cgroup-try" => (0, Warn("no cgroups here")),
         "--as-pid-1" => (0, Warn("no process namespace here")),
-        "--new-session" => (0, Warn("the command still shares roomwrap's console")),
         "--proc" | "--dev" | "--mqueue" => (1, Warn("no such filesystem to mount here")),
         "--hostname" => (1, Warn("no hostname namespace here")),
         "--argv0" => (1, Warn("not supported yet; the command gets its own name")),
@@ -249,11 +248,26 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
                 };
                 policy = policy.rule(src, access);
             }
-            "--remount-ro" => policy = policy.ro_bind(value(&mut iter, flag)?),
+            "--remount-ro" => {
+                // bwrap only makes what is there read-only: a hidden path
+                // stays hidden, and a path no rule gives is refused.
+                let path = value(&mut iter, flag)?;
+                let key = lexical_key(&path);
+                let covering = policy.rules().iter().rev().find(|rule| {
+                    let root = lexical_key(&rule.path.to_string_lossy());
+                    key == root || Path::new(&key).starts_with(Path::new(&root))
+                });
+                match covering.map(|rule| rule.access) {
+                    None => return Err(format!("{flag} {path}: no rule gives this path")),
+                    Some(Access::ReadWrite) => policy = policy.ro_bind(path),
+                    Some(_) => {}
+                }
+            }
             "--tmpfs" | "--hide" => policy = policy.hide(value(&mut iter, flag)?),
             "--unshare-net" | "--unshare-all" => policy = policy.network(Network::Deny),
             "--share-net" => policy = policy.network(Network::Allow),
             "--share-desktop" => policy = policy.desktop(Desktop::Shared),
+            "--new-session" => policy = policy.new_session(true),
             "--chdir" => chdir = Some(PathBuf::from(value(&mut iter, flag)?)),
             "--setenv" => {
                 let key = value(&mut iter, flag)?;

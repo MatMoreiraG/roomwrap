@@ -19,6 +19,7 @@
 use std::ffi::CString;
 use std::ffi::OsString;
 use std::io;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
@@ -33,6 +34,25 @@ use crate::Error;
 use crate::ExitCode;
 use crate::Policy;
 use crate::sys::seatbelt;
+
+/// The terminals roomwrap's standard input, output and error are on.
+fn terminals() -> Vec<PathBuf> {
+    let mut ttys: Vec<PathBuf> = Vec::new();
+    for fd in 0..3 {
+        let mut buf = [0 as libc::c_char; 128];
+        // SAFETY: ttyname_r writes at most buf.len() bytes, NUL included.
+        let ok = unsafe { libc::ttyname_r(fd, buf.as_mut_ptr(), buf.len()) } == 0;
+        if ok {
+            // SAFETY: ttyname_r succeeded, so buf holds a C string.
+            let name = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+            let path = PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes()));
+            if !ttys.contains(&path) {
+                ttys.push(path);
+            }
+        }
+    }
+    ttys
+}
 
 /// macOS' own tool that applies a profile and runs a command under it.
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
@@ -469,7 +489,13 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
         );
     }
     let locked = seatbelt::write_locks(&rules, Path::is_dir);
-    let profile = seatbelt::profile(&rules, &locked, policy.network, policy.desktop);
+    let profile = seatbelt::profile(
+        &rules,
+        &locked,
+        policy.network,
+        policy.desktop,
+        &terminals(),
+    );
 
     let mut base: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     for key in ["TMPDIR", "TMP", "TEMP"] {
@@ -484,7 +510,7 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
     }
 
     // SAFETY: isatty has no preconditions.
-    let own_group = unsafe { libc::isatty(libc::STDIN_FILENO) } == 0;
+    let own_group = policy.new_session || unsafe { libc::isatty(libc::STDIN_FILENO) } == 0;
     // Room for the list of open files, made before the fork.
     let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity(8192);
     let fds_ptr = fds.as_mut_ptr() as usize;

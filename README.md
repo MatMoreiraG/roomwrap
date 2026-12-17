@@ -65,7 +65,7 @@ everything under it, and a later rule on a deeper path wins there. So
 | `--bind-try`, `--dev-bind-try` | Same, skipped when SRC does not exist | Same |
 | `--ro-bind SRC DEST` | Read SRC (SRC = DEST); also read-only inside a `--bind` | Same |
 | `--ro-bind-try SRC DEST` | Same, skipped when SRC does not exist | Same |
-| `--remount-ro DEST` | Read-only, like `--ro-bind DEST DEST` | Same |
+| `--remount-ro DEST` | Makes a writable DEST read-only; a hidden one stays hidden, and one no rule gives is refused | Same |
 | `--tmpfs DEST` | DEST becomes **inaccessible**, even inside a `--bind`. It is not replaced by an empty writable directory; use `TEMP` for scratch space | Same; use `TMPDIR` for scratch space |
 | `--unshare-net` | No network. Unlike bwrap, which gives the sandbox its own `lo`, this blocks `localhost` too | Same |
 | `--share-net` | Network (the default); undoes `--unshare-net`/`--unshare-all` | Same, without Unix sockets |
@@ -80,7 +80,7 @@ everything under it, and a later rule on a deeper path wins there. So
 | `--cap-drop CAP` | Accepted: the container holds no privileges | Accepted: the sandbox holds no privileges |
 | `--disable-userns`, `--assert-userns-disabled`, `--level-prefix` | Accepted, no effect | Same |
 | `--proc DEST`, `--dev DEST`, `--mqueue DEST` | Accepted with a warning, nothing mounted | Same |
-| `--new-session` | Accepted with a warning: the command shares roomwrap's console | Always on when the input is not a terminal; in a terminal, accepted with a warning |
+| `--new-session` | The command gets a console of its own, hidden; what it reads and writes is passed through pipes. Always on when no standard handle is a console | The command gets a session of its own, with no terminal it can type into. Always on when the input is not a terminal |
 | `--as-pid-1`, `--hostname NAME`, `--argv0 VALUE` | Accepted with a warning, no effect | Same |
 | `--exec-label`, `--file-label`, `--perms`, `--size` | Accepted with a warning, no effect | Same |
 | `--cap-add CAP` | **Refused**: no privileges to add | Same |
@@ -242,17 +242,26 @@ On Windows:
   the Windows API (git, cargo, .NET, PowerShell's `[IO.File]::Delete`,
   `rmdir`, renames) work.
 - **Processes are visible.** Windows has no PID namespace. The command can
-  list other processes but cannot open or signal yours, because they don't
+  list other processes but cannot open them, because they don't
   grant the container any access.
 - **A folder you move during a run keeps its entries.** Windows does not
   recompute inherited entries on a move, so a folder you move from a
   writable part of a bind into a read-only or hidden part while a run is
-  going stays open to that run. The next run puts it right when it sets up
-  its rules. The command itself can't make such a move, since it can't write
+  going stays open to that run. The first run to cut it after all current
+  runs have ended puts it right. The command itself can't make such a move, since it can't write
   in those parts.
-- **Shared console.** The command writes to roomwrap's console, like a
-  bubblewrap command without `--new-session`. Its windows, though, go to a
-  desktop no one sees, so a GUI program needs `--share-desktop` to be used.
+- **In a console, without `--new-session`, the command shares it**, like a
+  bubblewrap command without `--new-session` shares the terminal: it can
+  read what the console shows, type into it and send Ctrl+Break to the
+  programs on it. With `--new-session`, or when roomwrap's input and output
+  are not a console, it gets a hidden console of its own. Its windows go to
+  a desktop no one sees, so a GUI program needs `--share-desktop` to be used.
+- **A cut path is closed to other runs too.** While a run cuts a hidden or
+  read-only path, runs with other rules lose what they inherited there,
+  until the last run holding the cut ends. Runs never gain access this way.
+- **A hide where Windows lets every app container read** (its own folders,
+  `Program Files`) needs a permission change there that you usually can't
+  make, so such a run is refused.
 - **Granting rewrites ACLs.** The first `--bind` or `--ro-bind` of a large
   tree takes a while. Paths you cannot change permissions on (for example
   under `Program Files`) cannot be granted, and filesystem roots are refused.
@@ -274,9 +283,11 @@ On macOS:
   network on, Unix sockets stay blocked.
 - **Processes are visible.** macOS has no PID namespace; the command can list
   other processes but cannot signal or inspect yours.
-- **In a terminal, what the command leaves running is not killed.** The
-  command stays in the terminal's process group so it can read the terminal;
-  with input from a pipe or file, leftovers are killed.
+- **In a terminal, without `--new-session`, the command shares it**, as with
+  bwrap: it stays in the terminal's process group, so it can read the
+  terminal and type into it, and what it leaves running is not killed. With
+  `--new-session`, or input from a pipe or file, it gets a session of its
+  own and leftovers are killed. It never reaches your other terminals.
 - **A hard link made before the run reaches a hidden file.** Seatbelt checks
   the name a file is opened by, so if a hidden file already has a second name
   in a bound folder, the command can open it there. bubblewrap's mounts work

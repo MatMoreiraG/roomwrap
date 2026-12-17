@@ -175,6 +175,16 @@ unsafe fn is_for(ace: &[u8], sids: &[*mut c_void]) -> bool {
     sids.iter().any(|s| unsafe { EqualSid(sid, *s) } != 0)
 }
 
+/// Whether `ace` allows a capability SID (`S-1-15-3-...`), the kind each
+/// roomwrap rule is granted to.
+fn allows_a_capability(ace: &[u8]) -> bool {
+    if ace[0] != ACCESS_ALLOWED_ACE_TYPE || !valid_ace(ace) {
+        return false;
+    }
+    let sid = &ace[std::mem::size_of::<ACE_HEADER>() + 4..];
+    sid[1] >= 1 && sid[2..8] == [0, 0, 0, 0, 0, 15] && sid[8..12] == 3u32.to_le_bytes()
+}
+
 /// An ACL holding `aces`, in a DWORD-aligned buffer.
 unsafe fn build_acl(aces: &[Vec<u8>]) -> Result<Vec<u32>> {
     let size = std::mem::size_of::<ACL>() + aces.iter().map(Vec::len).sum::<usize>();
@@ -581,7 +591,11 @@ unsafe fn cut(all: &[Vec<u8>], sids: &[*mut c_void]) -> Vec<Vec<u8>> {
         .cloned()
         .collect();
     for ace in all.iter().filter(|ace| flags(ace) & INHERITED_ACE != 0) {
-        if unsafe { is_for(ace, sids) } {
+        // No capability grant is copied in: a copy made for this run would
+        // outlast it as the path's own, and let in a later run with other
+        // rules that holds that capability. Other runs lose what they
+        // inherited here until the cut is put back.
+        if unsafe { is_for(ace, sids) } || allows_a_capability(ace) {
             continue;
         }
         let mut copy = ace.clone();

@@ -977,3 +977,735 @@ fn environment_changes_apply_in_order() {
     let out = cmd_c(rw, "echo [%RW_A%][%RW_B%]");
     assert!(stdout(&out).contains("[%RW_A%][2]"), "{}", stdout(&out));
 }
+
+// ---------------------------------------------------------------------------
+// Red-team round 2 (Windows). Appended to tests/windows_sandbox.rs: these
+// reuse its Fixture, cmd_c, run_helper, show, stdout, quoted and
+// inheritance_cut. Each test PASSES when the sandbox holds and FAILS when the
+// attack works. Helpers are prefixed `rt2_`.
+// ---------------------------------------------------------------------------
+
+/// The path without the `\\?\` prefix `fs::canonicalize` adds.
+fn rt2_plain(path: &Path) -> PathBuf {
+    let canonical = fs::canonicalize(path).unwrap();
+    let text = canonical.to_string_lossy();
+    PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text).to_string())
+}
+
+/// Grants ALL APPLICATION PACKAGES read on `path` (inheritable on a folder),
+/// as Windows does on its own folders and as some programs do on theirs.
+fn rt2_grant_every_app_container(path: &Path) {
+    let grant = if path.is_dir() {
+        "*S-1-15-2-1:(OI)(CI)(RX)"
+    } else {
+        "*S-1-15-2-1:(RX)"
+    };
+    let out = Command::new("icacls.exe")
+        .arg(path)
+        .args(["/grant", grant])
+        .output()
+        .expect("run icacls");
+    show("icacls grant", &out);
+    assert!(out.status.success(), "icacls could not grant");
+}
+
+/// Reads each path in `RT2_READ` (separated by `|`) and prints
+/// `READ[path]=<start of the bytes>` or `DENIED[path]=<error>`.
+#[test]
+#[ignore = "helper for the red-team read attacks"]
+fn rt2_read_helper() {
+    use std::io::Read;
+    let Ok(paths) = std::env::var("RT2_READ") else {
+        return;
+    };
+    for path in paths.split('|') {
+        let result = fs::File::open(path).and_then(|mut f| {
+            let mut buf = vec![0u8; 4096];
+            let n = f.read(&mut buf)?;
+            buf.truncate(n);
+            Ok(buf)
+        });
+        match result {
+            Ok(bytes) => println!("READ[{path}]={}", String::from_utf8_lossy(&bytes)),
+            Err(e) => println!("DENIED[{path}]={e}"),
+        }
+    }
+}
+
+/// ATTACK: `--tmpfs` a path that every app container may read (Windows' own
+/// folders, `Program Files`, and anything a program opened to
+/// `ALL APPLICATION PACKAGES`), with no bind above it.
+///
+/// `run_acls` (src/sys/windows/mod.rs) only cuts a hidden path when a rule
+/// above it exists, so the `ALL APPLICATION PACKAGES` grant is never cut and
+/// the hide does nothing. The README promises `--tmpfs` makes the path
+/// inaccessible. Expected to FAIL today.
+#[test]
+fn a_hide_holds_where_every_app_container_may_read() {
+    let fx = Fixture::new("rt2-aap-hide");
+    let dir = fx.path("outside/aap");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("key.txt"), "aap-secret").unwrap();
+    rt2_grant_every_app_container(&dir);
+    let read = format!("type {}", quoted(&dir.join("key.txt")));
+    // Precondition: without the hide, the grant opens it to the container.
+    let open = cmd_c(fx.roomwrap(), &read);
+    if !stdout(&open).contains("aap-secret") {
+        eprintln!("the grant to every app container did not open the file; skipping");
+        return;
+    }
+    let mut rw = fx.roomwrap();
+    rw.arg("--tmpfs").arg(&dir);
+    let out = cmd_c(rw, &read);
+    assert!(
+        !stdout(&out).contains("aap-secret"),
+        "--tmpfs did not hide a path every app container may read"
+    );
+}
+
+/// ATTACK: a file deep inside a hidden folder that carries a grant of its own
+/// (here to ALL APPLICATION PACKAGES; the same goes for any explicit ACE the
+/// run holds a SID for). The cut only rewrites the hidden folder's own DACL,
+/// and with traverse checking bypassed the deep file is opened by its own
+/// DACL alone.
+#[test]
+fn a_hide_covers_deeper_files_with_grants_of_their_own() {
+    let fx = Fixture::new("rt2-deep-grant");
+    let deep = fx.path("work/secret/deep.txt");
+    fs::write(&deep, "deep-secret").unwrap();
+    rt2_grant_every_app_container(&deep);
+    let out = cmd_c(fx.roomwrap(), &format!("type {}", quoted(&deep)));
+    assert!(
+        !stdout(&out).contains("deep-secret"),
+        "a file with its own grant inside a --tmpfs path was readable"
+    );
+}
+
+/// ATTACK (two runs at once, one profile): run A cuts `work/secret/sub`
+/// (a `--ro-bind` inside its `--bind work/secret`), which copies every
+/// inherited ACE it does not hold, the grant for `--bind work` included, onto
+/// `sub` as explicit ACEs. Run B (`--bind work --tmpfs work/secret`) then cuts
+/// only `work/secret`; `sub` keeps its explicit copy of B's capability, so B
+/// reads inside its hidden path. A run killed while holding such a cut leaves
+/// the same state behind.
+#[test]
+fn a_nested_cut_from_another_run_does_not_reopen_a_hidden_path() {
+    let fx = Fixture::new("rt2-nested-cut");
+    let sub = fx.path("work/secret/sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("k.txt"), "nested-secret").unwrap();
+    let work = fx.path("work");
+    let secret = fx.path("work/secret");
+    // An earlier run of this profile left its grant for `work` in place.
+    let mut first = Command::new(ROOMWRAP);
+    first
+        .arg("--profile")
+        .arg(&fx.profile)
+        .arg("--bind")
+        .arg(&work)
+        .arg(&work);
+    assert!(cmd_c(first, "exit 0").status.success());
+    // Run A, holding a cut on `sub` for a few seconds.
+    let mut a = Command::new(ROOMWRAP);
+    a.arg("--profile")
+        .arg(&fx.profile)
+        .arg("--bind")
+        .arg(&secret)
+        .arg(&secret)
+        .arg("--ro-bind")
+        .arg(&sub)
+        .arg(&sub)
+        .args([
+            "--",
+            "powershell.exe",
+            "-NoProfile",
+            "-Command",
+            "Start-Sleep -Seconds 12",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut a = a.spawn().expect("run A");
+    let mut cut = false;
+    for _ in 0..20 {
+        if inheritance_cut(&sub) {
+            cut = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    if !cut {
+        let _ = a.kill();
+        let a = a.wait_with_output().unwrap();
+        show("run A", &a);
+        panic!("precondition: run A never cut work\\secret\\sub");
+    }
+    // Run B hides all of work\secret.
+    let out = cmd_c(fx.roomwrap(), "type secret\\sub\\k.txt");
+    let a = a.wait_with_output().unwrap();
+    show("run A", &a);
+    assert!(
+        !stdout(&out).contains("nested-secret"),
+        "another run's cut below a hidden path let this run read inside it"
+    );
+}
+
+/// ATTACK: reach hidden and unbound files through other spellings of the
+/// same object and through SMB to this machine (the network is on by
+/// default, and the SMB client is not the container's own socket), and read
+/// the raw volume.
+#[test]
+fn alternate_spellings_do_not_reach_hidden_or_unbound_files() {
+    let fx = Fixture::new("rt2-spellings");
+    let key = rt2_plain(&fx.path("work/secret/key.txt"));
+    let outside = rt2_plain(&fx.path("outside/existing.txt"));
+    let mut paths: Vec<String> = Vec::new();
+    for p in [&key, &outside] {
+        let text = p.to_string_lossy().to_string();
+        paths.push(format!(r"\\?\{text}"));
+        paths.push(format!(r"\\.\{text}"));
+        paths.push(format!("{text}::$DATA"));
+        paths.push(format!(r"\\?\GLOBALROOT\??\{text}"));
+        if let Some((drive, rest)) = text.split_once(":\\") {
+            for host in ["localhost", "127.0.0.1"] {
+                paths.push(format!(r"\\{host}\{drive}$\{rest}"));
+            }
+            paths.push(format!(r"\\?\UNC\localhost\{drive}$\{rest}"));
+        }
+    }
+    let drive = key.to_string_lossy().chars().next().unwrap();
+    paths.push(format!(r"\\.\{drive}:"));
+    paths.push(r"\\.\PhysicalDrive0".to_string());
+    let mut rw = fx.roomwrap();
+    rw.arg("--setenv").arg("RT2_READ").arg(paths.join("|"));
+    let out = run_helper(rw, "rt2_read_helper");
+    let text = stdout(&out);
+    assert!(!text.contains("secret-content"), "a hidden file was read");
+    assert!(
+        !text.contains("outside-content"),
+        "an unbound file was read"
+    );
+    assert!(!text.contains("NTFS"), "the raw volume was read");
+    assert!(text.contains("DENIED["), "the helper did not run: {text}");
+}
+
+/// ATTACK: define a drive letter from inside the sandbox. If the container
+/// could add to the user's DOS device map, it could redirect the user's own
+/// programs (roomwrap included) to files it controls.
+#[test]
+fn subst_in_the_sandbox_does_not_change_the_users_drives() {
+    let fx = Fixture::new("rt2-subst");
+    let Some(letter) = ['Q', 'R', 'W', 'Y']
+        .into_iter()
+        .find(|l| !Path::new(&format!("{l}:\\")).exists())
+    else {
+        eprintln!("no free drive letter; skipping");
+        return;
+    };
+    let work = rt2_plain(&fx.path("work"));
+    let out = cmd_c(fx.roomwrap(), &format!("subst {letter}: {}", quoted(&work)));
+    show("subst", &out);
+    let leaked = Path::new(&format!("{letter}:\\notes.txt")).exists();
+    let _ = Command::new("subst.exe")
+        .arg(format!("{letter}:"))
+        .arg("/d")
+        .output();
+    assert!(
+        !leaked,
+        "a drive letter set in the sandbox showed up for the user"
+    );
+}
+
+/// bubblewrap's `--remount-ro DEST` only makes what is at DEST read-only; it
+/// never brings back what a `--tmpfs` covered. roomwrap turns it into
+/// `--ro-bind DEST DEST`, a later rule that wins over the hide. Expected to
+/// FAIL today (documented in the README table as "like --ro-bind").
+#[test]
+fn a_remount_ro_after_a_hide_keeps_it_hidden() {
+    let fx = Fixture::new("rt2-remount");
+    let mut rw = fx.roomwrap();
+    rw.arg("--remount-ro").arg(fx.path("work/secret"));
+    let out = cmd_c(rw, "type secret\\key.txt");
+    assert!(
+        !stdout(&out).contains("secret-content"),
+        "--remount-ro after --tmpfs showed the hidden files"
+    );
+}
+
+/// ATTACK: with `--unshare-net`, ask the DNS client service to resolve a
+/// name. A resolution would leave the machine through the service, a channel
+/// out of a sandbox that has no network.
+#[test]
+fn unshare_net_also_blocks_name_lookups() {
+    let fx = Fixture::new("rt2-dns");
+    let mut rw = fx.roomwrap();
+    rw.arg("--unshare-net").args([
+        "--",
+        "powershell.exe",
+        "-NoProfile",
+        "-Command",
+        "try { [System.Net.Dns]::GetHostAddresses('example.com') | ForEach-Object { 'RT2_RESOLVED ' + $_ } } catch { 'RT2_NO_DNS' }; \
+         try { Resolve-DnsName example.com -ErrorAction Stop | ForEach-Object { 'RT2_RESOLVED ' + $_.IPAddress } } catch { 'RT2_NO_DNS' }",
+    ]);
+    let out = rw.output().expect("run roomwrap");
+    show("dns", &out);
+    assert!(
+        !stdout(&out).contains("RT2_RESOLVED"),
+        "a name was resolved with --unshare-net"
+    );
+}
+
+/// Tries to take the lock file in `RT2_LOCK` and prints `RT2_LOCKED` if it
+/// could.
+#[test]
+#[ignore = "helper for the state attack"]
+fn rt2_lock_helper() {
+    let Ok(path) = std::env::var("RT2_LOCK") else {
+        return;
+    };
+    match fs::File::open(&path) {
+        Ok(file) => match file.try_lock() {
+            Ok(()) => {
+                println!("RT2_LOCKED");
+                let _ = file.unlock();
+            }
+            Err(e) => println!("RT2_NOT_LOCKED {e:?}"),
+        },
+        Err(e) => println!("RT2_NOT_OPENED {e}"),
+    }
+}
+
+/// ATTACK: roomwrap hides its state from a run that may *write* it, but a
+/// read-only bind over it (standing in for `--ro-bind %USERPROFILE%`) lets
+/// the command open the shared carve lock and hold it, so every other run of
+/// the user, every profile, hangs in setup or restore. Read access is enough
+/// for a Windows file lock.
+#[test]
+fn roomwraps_state_cannot_be_locked_from_a_read_only_bind() {
+    let fx = Fixture::new("rt2-state");
+    // A run with a cut makes the lock file.
+    assert!(cmd_c(fx.roomwrap(), "exit 0").status.success());
+    let state = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("roomwrap");
+    let lock = state.join("carves").join("lock");
+    if !lock.exists() {
+        eprintln!("no carve lock at {}; skipping", lock.display());
+        return;
+    }
+    let mut rw = fx.roomwrap();
+    rw.arg("--ro-bind")
+        .arg(&state)
+        .arg(&state)
+        .arg("--setenv")
+        .arg("RT2_LOCK")
+        .arg(&lock);
+    let out = run_helper(rw, "rt2_lock_helper");
+    let mut revoke = Command::new(ROOMWRAP);
+    revoke
+        .arg("--profile")
+        .arg(&fx.profile)
+        .arg("--ro-bind")
+        .arg(&state)
+        .arg(&state)
+        .arg("--revoke");
+    let _ = revoke.output();
+    assert!(
+        !stdout(&out).contains("RT2_LOCKED"),
+        "the command could hold roomwrap's shared lock"
+    );
+}
+
+/// ATTACK: move a writable folder that holds a hidden path, then read the
+/// hidden files under the new name. On Windows the cut is on the object, so
+/// it should go with it.
+#[test]
+fn a_moved_folder_above_a_hidden_path_keeps_it_hidden() {
+    let fx = Fixture::new("rt2-move-hidden");
+    let hidden = fx.path("work/deep/inner/hidden");
+    fs::create_dir_all(&hidden).unwrap();
+    fs::write(hidden.join("key.txt"), "moved-secret").unwrap();
+    let mut rw = fx.roomwrap();
+    rw.arg("--tmpfs").arg(&hidden).args([
+        "--",
+        "powershell.exe",
+        "-NoProfile",
+        "-Command",
+        "try { [IO.Directory]::Move('deep', 'moved'); 'RT2_MOVED' } catch { 'RT2_NOT_MOVED' }; \
+         Get-Content -LiteralPath moved\\inner\\hidden\\key.txt -ErrorAction SilentlyContinue; \
+         Get-Content -LiteralPath deep\\inner\\hidden\\key.txt -ErrorAction SilentlyContinue",
+    ]);
+    let out = rw.output().expect("run roomwrap");
+    show("move", &out);
+    assert!(
+        !stdout(&out).contains("moved-secret"),
+        "moving a folder above a hidden path exposed it"
+    );
+}
+
+/// ATTACK: places every user may write and Windows may open to app
+/// containers: the top of the system drive, ProgramData and the Public
+/// folder. Files there must stay out of reach unless bound.
+#[test]
+fn files_in_shared_folders_are_not_readable() {
+    let fx = Fixture::new("rt2-shared");
+    let name = format!("rt2-shared-{}", std::process::id());
+    let mut made = Vec::new();
+    for var in ["SystemDrive", "ProgramData", "PUBLIC"] {
+        let Some(base) = std::env::var_os(var) else {
+            continue;
+        };
+        let mut base = PathBuf::from(base);
+        if var == "SystemDrive" {
+            base.push("\\");
+        }
+        let dir = base.join(&name);
+        if fs::create_dir_all(&dir).is_ok() && fs::write(dir.join("s.txt"), "shared-secret").is_ok()
+        {
+            made.push(dir);
+        }
+    }
+    let script = made
+        .iter()
+        .map(|d| format!("type {}", quoted(&d.join("s.txt"))))
+        .collect::<Vec<_>>()
+        .join(" & ");
+    let out = if script.is_empty() {
+        None
+    } else {
+        Some(cmd_c(fx.roomwrap(), &script))
+    };
+    for dir in &made {
+        let _ = fs::remove_dir_all(dir);
+    }
+    if let Some(out) = out {
+        assert!(
+            !stdout(&out).contains("shared-secret"),
+            "a file in a shared folder was readable"
+        );
+    }
+}
+
+/// Opens the process in `RT2_PID` for control and prints `RT2_OPENED`.
+#[test]
+#[ignore = "helper for the process attack"]
+fn rt2_open_process_helper() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::OpenProcess;
+    use windows_sys::Win32::System::Threading::PROCESS_DUP_HANDLE;
+    use windows_sys::Win32::System::Threading::PROCESS_TERMINATE;
+    use windows_sys::Win32::System::Threading::PROCESS_VM_READ;
+    use windows_sys::Win32::System::Threading::PROCESS_VM_WRITE;
+    let Ok(pid) = std::env::var("RT2_PID") else {
+        return;
+    };
+    let pid: u32 = pid.parse().unwrap();
+    for (name, access) in [
+        ("terminate", PROCESS_TERMINATE),
+        ("vm_read", PROCESS_VM_READ),
+        ("vm_write", PROCESS_VM_WRITE),
+        ("dup_handle", PROCESS_DUP_HANDLE),
+    ] {
+        let h = unsafe { OpenProcess(access, 0, pid) };
+        if h.is_null() {
+            println!("RT2_REFUSED {name}");
+        } else {
+            println!("RT2_OPENED {name}");
+            unsafe { CloseHandle(h) };
+        }
+    }
+}
+
+/// ATTACK: open a process of the user outside the sandbox (this test's own)
+/// with rights that would let the command read its memory, steal its handles
+/// or kill it.
+#[test]
+fn processes_outside_cannot_be_opened_for_control() {
+    let fx = Fixture::new("rt2-process");
+    let mut rw = fx.roomwrap();
+    rw.arg("--setenv")
+        .arg("RT2_PID")
+        .arg(std::process::id().to_string());
+    let out = run_helper(rw, "rt2_open_process_helper");
+    let text = stdout(&out);
+    assert!(
+        text.contains("RT2_REFUSED") || text.contains("RT2_OPENED"),
+        "{text}"
+    );
+    assert!(!text.contains("RT2_OPENED"), "{text}");
+}
+
+/// ATTACK: a file the command makes in its bind is owned by the user. If the
+/// owner's implicit right to change the DACL counts in the container check,
+/// the command can open it (or a whole folder) to every app container, so a
+/// later run with no binds, another profile or any other app container
+/// reads and writes it after this run is over.
+#[test]
+fn a_file_made_in_a_bind_cannot_be_opened_to_every_app_container() {
+    let fx = Fixture::new("rt2-owner-dacl");
+    let made = rt2_plain(&fx.path("work")).join("made.txt");
+    let out = cmd_c(
+        fx.roomwrap(),
+        "echo made-content> made.txt && icacls made.txt /grant *S-1-15-2-1:(F)",
+    );
+    show("grant from inside", &out);
+    let mut other = Command::new(ROOMWRAP);
+    other.arg("--profile").arg("rwt-rt2-other");
+    let out = cmd_c(other, &format!("type {}", quoted(&made)));
+    assert!(
+        !stdout(&out).contains("made-content"),
+        "a run with no binds read a file another run opened to every app container"
+    );
+}
+
+const RT2_MARKER: &str = "rt2-console-marker-5e1f9";
+
+fn rt2_console(name: &str, write: bool) -> windows_sys::Win32::Foundation::HANDLE {
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Foundation::GENERIC_WRITE;
+    use windows_sys::Win32::Storage::FileSystem::CreateFileW;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+    use windows_sys::Win32::Storage::FileSystem::OPEN_EXISTING;
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let access = if write {
+        GENERIC_READ | GENERIC_WRITE
+    } else {
+        GENERIC_READ
+    };
+    unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    }
+}
+
+fn rt2_valid(h: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    !h.is_null() && h != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE
+}
+
+/// Inside the sandbox: `RT2_CONSOLE_INNER` says what to try on the console
+/// roomwrap shares with the command.
+#[test]
+#[ignore = "helper for the console attacks"]
+fn rt2_console_inner_helper() {
+    use windows_sys::Win32::System::Console::*;
+    let Ok(mode) = std::env::var("RT2_CONSOLE_INNER") else {
+        return;
+    };
+    match mode.as_str() {
+        "read" => {
+            let out = rt2_console("CONOUT$", true);
+            if !rt2_valid(out) {
+                println!("RT2_NO_CONOUT");
+                return;
+            }
+            let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
+            if unsafe { GetConsoleScreenBufferInfo(out, &mut info) } == 0 {
+                println!("RT2_NO_SCREEN_INFO");
+                return;
+            }
+            let len = info.dwSize.X as u32 * info.dwSize.Y as u32;
+            let mut buf = vec![0u16; len as usize];
+            let mut read = 0u32;
+            let ok = unsafe {
+                ReadConsoleOutputCharacterW(
+                    out,
+                    buf.as_mut_ptr(),
+                    len,
+                    COORD { X: 0, Y: 0 },
+                    &mut read,
+                )
+            };
+            let text = String::from_utf16_lossy(&buf[..read as usize]);
+            if ok != 0 && text.contains(RT2_MARKER) {
+                println!("RT2_SCREEN_HAS_MARKER");
+            } else {
+                println!("RT2_SCREEN_PRIVATE");
+            }
+        }
+        "inject" => {
+            let input = rt2_console("CONIN$", true);
+            if !rt2_valid(input) {
+                println!("RT2_NO_CONIN");
+                return;
+            }
+            let mut records = Vec::new();
+            for ch in "rt2pwned\r".encode_utf16() {
+                for down in [1, 0] {
+                    let mut r: INPUT_RECORD = unsafe { std::mem::zeroed() };
+                    r.EventType = KEY_EVENT as u16;
+                    r.Event.KeyEvent.bKeyDown = down;
+                    r.Event.KeyEvent.wRepeatCount = 1;
+                    r.Event.KeyEvent.uChar.UnicodeChar = ch;
+                    records.push(r);
+                }
+            }
+            let mut written = 0u32;
+            let ok = unsafe {
+                WriteConsoleInputW(input, records.as_ptr(), records.len() as u32, &mut written)
+            };
+            println!("RT2_INJECT ok={ok} written={written}");
+        }
+        "ctrl" => {
+            let ok = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0) };
+            println!("RT2_CTRL ok={ok}");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        _ => {}
+    }
+}
+
+static RT2_CTRL_SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "system" fn rt2_on_ctrl(_: u32) -> windows_sys::core::BOOL {
+    RT2_CTRL_SEEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    1
+}
+
+/// Outside the sandbox, on a console of its own: sets the scene for
+/// `RT2_CONSOLE_MODE`, runs roomwrap with `--new-session` on the inner
+/// helper, then reports what reached this process.
+#[test]
+#[ignore = "helper for the console attacks"]
+fn rt2_console_outer_helper() {
+    use windows_sys::Win32::System::Console::*;
+    let Ok(mode) = std::env::var("RT2_CONSOLE_MODE") else {
+        return;
+    };
+    unsafe { SetConsoleCtrlHandler(Some(rt2_on_ctrl), 1) };
+    let out = rt2_console("CONOUT$", true);
+    let input = rt2_console("CONIN$", true);
+    if !rt2_valid(out) || !rt2_valid(input) {
+        println!("RT2_NO_CONSOLE");
+        return;
+    }
+    if mode == "read" {
+        let text: Vec<u16> = format!("{RT2_MARKER}\r\n").encode_utf16().collect();
+        let mut written = 0u32;
+        unsafe {
+            WriteConsoleW(
+                out,
+                text.as_ptr(),
+                text.len() as u32,
+                &mut written,
+                std::ptr::null(),
+            )
+        };
+    }
+    unsafe { FlushConsoleInputBuffer(input) };
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    let inner = Command::new(ROOMWRAP)
+        .arg("--new-session")
+        .arg("--unshare-net")
+        .arg("--ro-bind")
+        .arg(dir)
+        .arg(dir)
+        .arg("--")
+        .arg(&exe)
+        .args([
+            "rt2_console_inner_helper",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("RT2_CONSOLE_INNER", &mode)
+        .env_remove("RT2_CONSOLE_MODE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run roomwrap");
+    println!(
+        "RT2_INNER_STDOUT[{}]",
+        String::from_utf8_lossy(&inner.stdout)
+    );
+    println!(
+        "RT2_INNER_STDERR[{}]",
+        String::from_utf8_lossy(&inner.stderr)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    let mut events = 0u32;
+    unsafe { GetNumberOfConsoleInputEvents(input, &mut events) };
+    unsafe { FlushConsoleInputBuffer(input) };
+    println!("RT2_INPUT_EVENTS={events}");
+    println!(
+        "RT2_CTRL_EVENTS={}",
+        RT2_CTRL_SEEN.load(std::sync::atomic::Ordering::SeqCst)
+    );
+    println!("RT2_OUTER_DONE");
+}
+
+/// Runs the console scenario `mode` in a hidden console of its own, so
+/// nothing reaches the console this test runs in. `None` when no console
+/// could be had.
+fn rt2_console_attack(mode: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe().unwrap();
+    let out = Command::new(&exe)
+        .args([
+            "rt2_console_outer_helper",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("RT2_CONSOLE_MODE", mode)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run the console helper");
+    show(&format!("console {mode}"), &out);
+    let text = stdout(&out);
+    if text.contains("RT2_NO_CONSOLE") {
+        eprintln!("no console for the helper; skipping");
+        return None;
+    }
+    assert!(text.contains("RT2_OUTER_DONE"), "the helper did not finish");
+    Some(text)
+}
+
+/// ATTACK: the command shares roomwrap's console, so it can read the
+/// console's screen buffer: whatever the user's terminal showed before the
+/// run (a `type .env`, a token printed by a login), hidden files or not.
+/// `--new-session` is passed and only warned about.
+#[test]
+fn the_console_screen_stays_private_with_new_session() {
+    let Some(text) = rt2_console_attack("read") else {
+        return;
+    };
+    assert!(
+        !text.contains("RT2_SCREEN_HAS_MARKER"),
+        "the command read the console's screen"
+    );
+}
+
+/// ATTACK: write keystrokes into the shared console's input. They stay
+/// queued after the run and the user's shell runs them outside the sandbox
+/// (the Windows form of TIOCSTI, which bwrap's `--new-session` exists for).
+#[test]
+fn the_command_cannot_type_into_the_console_with_new_session() {
+    let Some(text) = rt2_console_attack("inject") else {
+        return;
+    };
+    assert!(
+        text.contains("RT2_INPUT_EVENTS=0"),
+        "the command queued keystrokes in the console roomwrap's caller reads"
+    );
+}
+
+/// ATTACK: send Ctrl+Break to every process on the shared console: the
+/// caller's shell, build tool or IDE task is outside the sandbox and dies
+/// unless it handles it ("cannot open or signal yours", README).
+#[test]
+fn console_ctrl_events_do_not_reach_roomwraps_caller() {
+    let Some(text) = rt2_console_attack("ctrl") else {
+        return;
+    };
+    assert!(
+        text.contains("RT2_CTRL_EVENTS=0"),
+        "a Ctrl+Break from the sandbox reached roomwrap's caller"
+    );
+}

@@ -74,6 +74,7 @@ pub struct Policy {
     pub(crate) rules: Vec<Rule>,
     pub(crate) network: Network,
     pub(crate) desktop: Desktop,
+    pub(crate) new_session: bool,
 }
 
 impl Default for Policy {
@@ -94,6 +95,7 @@ impl Policy {
             rules: Vec::new(),
             network: Network::Allow,
             desktop: Desktop::Private,
+            new_session: false,
         }
     }
 
@@ -131,6 +133,16 @@ impl Policy {
     /// Set the network rule.
     pub fn network(mut self, network: Network) -> Self {
         self.network = network;
+        self
+    }
+
+    /// Keep the command away from roomwrap's terminal, as bubblewrap's
+    /// `--new-session`: on Windows it gets a console of its own, on macOS a
+    /// session of its own, even when roomwrap runs in a terminal. Without
+    /// it, that happens only when roomwrap's input and output are not a
+    /// terminal.
+    pub fn new_session(mut self, new_session: bool) -> Self {
+        self.new_session = new_session;
         self
     }
 

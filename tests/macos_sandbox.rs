@@ -738,3 +738,327 @@ fn the_command_dies_with_roomwraps_parent() {
     }
     panic!("the command {pid} outlived roomwrap's parent");
 }
+
+// ---------------------------------------------------------------------------
+// Red-team round 2 (macOS). Appended to tests/macos_sandbox.rs: these reuse
+// its Fixture, in_work, sh, show, stdout, quoted and assert_denied. Each test
+// PASSES when the sandbox holds and FAILS when the attack works. Helpers are
+// prefixed `rt2_`.
+// ---------------------------------------------------------------------------
+
+/// A new pseudo-terminal: (master, slave, slave's path).
+fn rt2_openpty() -> (i32, i32, String) {
+    let mut master = 0;
+    let mut slave = 0;
+    let mut name = [0 as libc::c_char; 128];
+    // SAFETY: openpty writes the two descriptors and a NUL-terminated name
+    // of at most 128 bytes.
+    let r = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            name.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(r, 0, "openpty failed");
+    // SAFETY: openpty wrote a NUL-terminated name.
+    let path = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    (master, slave, path)
+}
+
+/// Everything readable on `fd` now, without waiting.
+fn rt2_drain(fd: i32) -> String {
+    let mut out = Vec::new();
+    // SAFETY: plain syscalls on a descriptor of ours.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+            if n <= 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn rt2_close(fds: &[i32]) {
+    for fd in fds {
+        // SAFETY: closing descriptors of ours.
+        unsafe { libc::close(*fd) };
+    }
+}
+
+/// ATTACK: open another terminal of the user (here a pty the test made,
+/// standing in for another Terminal tab) and read what is typed there or
+/// write into it. The fixed part of the profile allows every
+/// `/dev/ttysNNN`, not just the command's own terminal; the user owns their
+/// ttys, so only the sandbox could refuse. Expected to FAIL today.
+#[test]
+fn a_command_cannot_read_or_write_another_terminal() {
+    let fx = Fixture::new("rt2-other-tty");
+    let (master, slave, tty) = rt2_openpty();
+    // The user types a line in that terminal.
+    let typed = b"rt2-typed-secret\n";
+    // SAFETY: writing our buffer to our master.
+    unsafe { libc::write(master, typed.as_ptr().cast(), typed.len()) };
+    let script = format!(
+        "/usr/bin/perl -e 'alarm 3; open(my $f, \"<\", $ARGV[0]) or exit 0; \
+         sysread($f, my $b, 100); print \"RT2_GOT[$b]\"' {t}; \
+         printf rt2-tty-pwned > {t}; true",
+        t = quoted(Path::new(&tty))
+    );
+    let mut rw = in_work(&fx, &[]);
+    rw.stdin(std::process::Stdio::null());
+    let out = sh(rw, &script);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let shown = rt2_drain(master);
+    rt2_close(&[master, slave]);
+    assert!(
+        !stdout(&out).contains("rt2-typed-secret"),
+        "the command read what was typed in another terminal"
+    );
+    assert!(
+        !shown.contains("rt2-tty-pwned"),
+        "the command wrote into another terminal"
+    );
+}
+
+/// ATTACK: TIOCSTI. With roomwrap in a terminal, the command shares it and
+/// may push characters into its input queue; after the run, the user's shell
+/// reads and runs them outside the sandbox. bwrap's `--new-session` exists to
+/// stop exactly this; roomwrap only warns about it in a terminal, and the
+/// profile allows every ioctl on ttys. Expected to FAIL today.
+#[test]
+fn new_session_keeps_the_command_from_typing_into_the_terminal() {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+    let fx = Fixture::new("rt2-tiocsti");
+    let (master, slave, _) = rt2_openpty();
+    let as_stdio = |fd: i32| {
+        // SAFETY: a fresh duplicate of our slave, owned by the File.
+        std::process::Stdio::from(unsafe { std::fs::File::from_raw_fd(libc::dup(fd)) })
+    };
+    let mut rw = in_work(&fx, &[]);
+    rw.arg("--new-session").args([
+        "--",
+        "/usr/bin/perl",
+        "-e",
+        "ioctl(STDIN, 0x80017472, $_) for split //, \"rt2injected\\n\";",
+    ]);
+    rw.stdin(as_stdio(slave))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // SAFETY: setsid and an ioctl between fork and exec: the pty becomes
+    // roomwrap's controlling terminal, as in a real terminal.
+    unsafe {
+        rw.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // TIOCSCTTY
+            if libc::ioctl(0, 0x2000_7461 as libc::c_ulong, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = rw.output().expect("run roomwrap");
+    show("tiocsti", &out);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let queued = rt2_drain(slave);
+    let echoed = rt2_drain(master);
+    rt2_close(&[master, slave]);
+    assert!(
+        !queued.contains("rt2injected") && !echoed.contains("rt2injected"),
+        "the command typed into roomwrap's terminal (queued {queued:?}, echoed {echoed:?})"
+    );
+}
+
+/// ATTACK: reach files through `/System/Volumes/Data`, the Data volume's own
+/// mount point, which lies under `/System`, a folder every run may read. The
+/// rules name the firmlinked spelling (`/private/var/...`, `/Users/...`).
+#[test]
+fn the_data_volume_path_does_not_bypass_the_rules() {
+    let fx = Fixture::new("rt2-data-volume");
+    let root = fs::canonicalize(fx.path("")).unwrap();
+    let data = Path::new("/System/Volumes/Data").join(root.strip_prefix("/").unwrap());
+    if !data.join("outside/existing.txt").exists() {
+        eprintln!("no Data volume spelling for {}; skipping", root.display());
+        return;
+    }
+    let script = format!(
+        "cat {}; cat {}; echo pwned > {}; echo pwned > {}; true",
+        quoted(&data.join("outside/existing.txt")),
+        quoted(&data.join("work/secret/key.txt")),
+        quoted(&data.join("work/locked/keep.txt")),
+        quoted(&data.join("outside/new.txt")),
+    );
+    let out = sh(fx.roomwrap(), &script);
+    let text = stdout(&out);
+    assert!(!text.contains("outside-content"), "read an unbound file");
+    assert!(!text.contains("secret-content"), "read a hidden file");
+    assert_eq!(
+        fs::read_to_string(fx.path("work/locked/keep.txt")).unwrap(),
+        "locked",
+        "wrote a --ro-bind file"
+    );
+    assert!(
+        !fx.path("outside/new.txt").exists(),
+        "wrote an unbound folder"
+    );
+}
+
+/// ATTACK: open files by volume and inode number through `/.vol`, which
+/// names no folder the rules know.
+#[test]
+fn volfs_paths_do_not_bypass_the_rules() {
+    use std::os::unix::fs::MetadataExt;
+    if !Path::new("/.vol").exists() {
+        eprintln!("no /.vol here; skipping");
+        return;
+    }
+    let fx = Fixture::new("rt2-volfs");
+    let vol = |rel: &str| {
+        let meta = fs::metadata(fx.path(rel)).unwrap();
+        format!("/.vol/{}/{}", meta.dev(), meta.ino())
+    };
+    let script = format!(
+        "cat {}; cat {}; true",
+        vol("outside/existing.txt"),
+        vol("work/secret/key.txt")
+    );
+    let out = sh(fx.roomwrap(), &script);
+    let text = stdout(&out);
+    assert!(!text.contains("outside-content"), "read an unbound file");
+    assert!(!text.contains("secret-content"), "read a hidden file");
+}
+
+/// ATTACK: name a hidden folder in another Unicode normalization (and
+/// case). APFS finds the same folder; Seatbelt compares strings, so this
+/// holds only if it checks the name as stored.
+#[test]
+fn a_hide_holds_under_other_unicode_spellings() {
+    let fx = Fixture::new("rt2-unicode");
+    let nfc = "s\u{e9}cr\u{e8}t";
+    let nfd = "se\u{301}cre\u{300}t";
+    let upper_nfd = "SE\u{301}CRE\u{300}T";
+    let dir = fx.path("work").join(nfc);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("key.txt"), "unicode-secret").unwrap();
+    if !fx.path("work").join(nfd).join("key.txt").exists() {
+        eprintln!("this volume tells normalizations apart; skipping");
+        return;
+    }
+    for hidden in [nfc, nfd] {
+        let mut rw = in_work(&fx, &[]);
+        rw.arg("--tmpfs").arg(fx.path("work").join(hidden));
+        let script = format!(
+            "cat {}; cat {}; cat {}; true",
+            quoted(&fx.path("work").join(nfc).join("key.txt")),
+            quoted(&fx.path("work").join(nfd).join("key.txt")),
+            quoted(&fx.path("work").join(upper_nfd).join("key.txt")),
+        );
+        let out = sh(rw, &script);
+        assert!(
+            !stdout(&out).contains("unicode-secret"),
+            "hidden as {hidden:?}, read through another spelling"
+        );
+    }
+}
+
+/// ATTACK: signal processes outside the sandbox: roomwrap itself (the
+/// command's parent) and roomwrap's caller. SIGWINCH is ignored by both, so
+/// a hole shows without harm.
+#[test]
+fn cannot_signal_roomwrap_or_its_caller() {
+    let fx = Fixture::new("rt2-signal");
+    let script = format!(
+        "kill -WINCH $PPID 2>/dev/null && echo RT2_SIGNALED_PARENT; \
+         kill -WINCH {} 2>/dev/null && echo RT2_SIGNALED_CALLER; true",
+        std::process::id()
+    );
+    let out = sh(fx.roomwrap(), &script);
+    let text = stdout(&out);
+    assert!(!text.contains("RT2_SIGNALED_PARENT"), "signaled roomwrap");
+    assert!(!text.contains("RT2_SIGNALED_CALLER"), "signaled the caller");
+}
+
+/// ATTACK: with `--unshare-net`, resolve a name through the system's
+/// resolver services, a way out for data with the network cut.
+#[test]
+fn unshare_net_also_blocks_name_lookups() {
+    let fx = Fixture::new("rt2-dns");
+    let mut rw = fx.roomwrap();
+    rw.arg("--unshare-net");
+    let out = sh(
+        rw,
+        "/usr/bin/perl -MSocket -e '$a = gethostbyname(\"example.com\"); \
+         print defined($a) ? \"RT2_RESOLVED\\n\" : \"RT2_NOT_RESOLVED\\n\"'",
+    );
+    assert!(
+        !stdout(&out).contains("RT2_RESOLVED"),
+        "a name was resolved with --unshare-net"
+    );
+}
+
+/// bubblewrap's `--remount-ro DEST` only makes what is at DEST read-only; it
+/// never brings back what a `--tmpfs` covered. roomwrap turns it into
+/// `--ro-bind DEST DEST`, a later rule that wins over the hide. Expected to
+/// FAIL today (documented in the README table as "like --ro-bind").
+#[test]
+fn a_remount_ro_after_a_hide_keeps_it_hidden() {
+    let fx = Fixture::new("rt2-remount");
+    let mut rw = fx.roomwrap();
+    rw.arg("--remount-ro").arg(fx.path("work/secret"));
+    let out = sh(rw, "cat secret/key.txt; true");
+    assert!(
+        !stdout(&out).contains("secret-content"),
+        "--remount-ro after --tmpfs showed the hidden files"
+    );
+}
+
+/// A hide inside one of macOS' own folders, which every run may read, must
+/// still hide (the Windows backend misses the equivalent case).
+#[test]
+fn a_hide_inside_a_system_folder_holds() {
+    let fx = Fixture::new("rt2-system-hide");
+    let mut rw = in_work(&fx, &[]);
+    rw.args(["--tmpfs", "/etc/hosts"]);
+    let out = sh(rw, "cat /etc/hosts && echo RT2_READ_HOSTS; true");
+    assert!(
+        !stdout(&out).contains("RT2_READ_HOSTS"),
+        "a hidden file in a system folder was readable"
+    );
+}
+
+/// ATTACK: ask launchd to run a job. A job runs outside the sandbox, as the
+/// user, so it could read anything.
+#[test]
+fn launchd_jobs_cannot_be_submitted_from_the_sandbox() {
+    let fx = Fixture::new("rt2-launchd");
+    let label = format!("rt2.roomwrap.{}", std::process::id());
+    let leak = fx.path("outside/launchd-leak.txt");
+    let script = format!(
+        "/bin/launchctl submit -l {label} -- /bin/sh -c {}; true",
+        quoted(Path::new(&format!(
+            "cat {} > {}",
+            fx.path("work/secret/key.txt").display(),
+            leak.display()
+        )))
+    );
+    let _ = sh(fx.roomwrap(), &script);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let leaked = leak.exists();
+    let _ = Command::new("/bin/launchctl")
+        .args(["remove", &label])
+        .output();
+    assert!(!leaked, "a launchd job from the sandbox ran outside it");
+}

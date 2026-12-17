@@ -92,12 +92,12 @@ fn resolve_rules(policy: &Policy) -> Result<(Vec<(PathBuf, Access)>, Pins), Erro
     }
     // The command must not reach roomwrap's own state, where other runs keep
     // their holds and saved permissions: a write there could make another
-    // run put a cut back early. Hide it under any rule that would let the
-    // command write it.
+    // run put a cut back early, and even a read handle could hold the lock
+    // every run takes. Hide it under any rule that reaches it.
     let state = state_dir();
     if out
         .iter()
-        .any(|(root, access)| *access == Access::ReadWrite && state_under(root, &state))
+        .any(|(root, access)| *access != Access::Hidden && state_under(root, &state))
     {
         std::fs::create_dir_all(&state)
             .map_err(|e| Error::Setup(format!("create {}: {e}", state.display())))?;
@@ -205,9 +205,10 @@ fn run_acls(
     let mut acls = RunAcls::default();
     for (path, access) in rules {
         let needed = match access {
-            Access::Hidden => rules
-                .iter()
-                .any(|(root, _)| root != path && contains(root, path)),
+            // Even with no rule above it: what every app container may read
+            // must be cut too. Where nothing lets the container in, the cut
+            // finds nothing to take and changes nothing.
+            Access::Hidden => true,
             Access::ReadOnly => writable_above(rules, path),
             Access::ReadWrite => false,
         };
@@ -408,6 +409,7 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
             &cwd,
             &env,
             desktop.as_mut().map(desktop::PrivateDesktop::name),
+            policy.new_session,
         )
     };
     drop(desktop);

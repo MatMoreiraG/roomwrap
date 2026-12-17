@@ -68,7 +68,6 @@ const BASE: &str = r#"(version 1)
   (literal "/dev/tty")
   (literal "/dev/ptmx")
   (literal "/dev/dtracehelper")
-  (regex #"^/dev/ttys[0-9]+$")
   (subpath "/dev/fd"))
 (allow file-read*
   (literal "/dev/random")
@@ -170,6 +169,7 @@ pub(crate) fn profile(
     locked: &[PathBuf],
     network: Network,
     desktop: Desktop,
+    ttys: &[PathBuf],
 ) -> Profile {
     let mut text = String::from(BASE);
     let mut params: Vec<(String, String)> = Vec::new();
@@ -178,6 +178,19 @@ pub(crate) fn profile(
         params.push((name.clone(), path.to_string_lossy().into_owned()));
         format!("(param {})", quote(&name))
     };
+
+    // Only the terminals roomwrap's own input and output are on, never the
+    // user's other terminals, whose keys the command could read.
+    if !ttys.is_empty() {
+        let literals: Vec<String> = ttys
+            .iter()
+            .map(|tty| format!("(literal {})", param("TTY", tty)))
+            .collect();
+        text.push_str(&format!(
+            "(allow file-read* file-write* file-ioctl {})\n",
+            literals.join(" ")
+        ));
+    }
 
     for (path, access) in rules {
         let ops = match access {
@@ -316,6 +329,7 @@ mod tests {
             &[],
             Network::Deny,
             Desktop::Private,
+            &[],
         );
         let rw = p
             .text
@@ -369,7 +383,7 @@ mod tests {
         for path in ["/r", "/", "/w/c/ro.txt", "/w/a/b/secret"] {
             assert!(!names.contains(&path), "{path} in {names:?}");
         }
-        let p = profile(&r, &locks, Network::Deny, Desktop::Private);
+        let p = profile(&r, &locks, Network::Deny, Desktop::Private, &[]);
         let last = p.text.lines().last().unwrap();
         assert!(last.starts_with("(deny file-write* (literal"), "{last}");
     }
@@ -385,6 +399,7 @@ mod tests {
             &[],
             Network::Deny,
             Desktop::Private,
+            &[],
         );
         let deny = p
             .text
@@ -417,6 +432,7 @@ mod tests {
             &[],
             Network::Deny,
             Desktop::Private,
+            &[],
         );
         assert!(!p.text.contains("(allow default)"), "{}", p.text);
         assert!(p.params.iter().any(|(_, v)| v == odd));
@@ -429,6 +445,7 @@ mod tests {
             &[],
             Network::Deny,
             Desktop::Private,
+            &[],
         );
         let above: Vec<&str> = p
             .params
@@ -441,10 +458,10 @@ mod tests {
 
     #[test]
     fn network_and_desktop_are_off_unless_allowed() {
-        let off = profile(&[], &[], Network::Deny, Desktop::Private);
+        let off = profile(&[], &[], Network::Deny, Desktop::Private, &[]);
         assert!(!off.text.contains("network-outbound"));
         assert!(!off.text.contains("(allow mach-lookup)\n"));
-        let on = profile(&[], &[], Network::Allow, Desktop::Shared);
+        let on = profile(&[], &[], Network::Allow, Desktop::Shared, &[]);
         assert!(on.text.contains("(allow network-outbound (remote ip))"));
         assert!(on.text.contains("(allow mach-lookup)\n"));
     }

@@ -21,6 +21,7 @@ use windows_sys::Win32::Foundation::SetHandleInformation;
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::Console::CTRL_BREAK_EVENT;
 use windows_sys::Win32::System::Console::CTRL_C_EVENT;
+use windows_sys::Win32::System::Console::GetConsoleMode;
 use windows_sys::Win32::System::Console::GetStdHandle;
 use windows_sys::Win32::System::Console::STD_ERROR_HANDLE;
 use windows_sys::Win32::System::Console::STD_INPUT_HANDLE;
@@ -32,6 +33,9 @@ use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 use windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
 use windows_sys::Win32::System::JobObjects::JobObjectExtendedLimitInformation;
 use windows_sys::Win32::System::JobObjects::SetInformationJobObject;
+use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT;
 use windows_sys::Win32::System::Threading::CreateProcessW;
 use windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT;
@@ -115,8 +119,46 @@ fn environment_block(env: &[(OsString, OsString)]) -> Vec<u16> {
 
 /// While the command runs, Ctrl+C and Ctrl+Break reach it through the shared
 /// console; roomwrap ignores them and waits for the command to exit.
+/// A command on a console of its own gets no Ctrl+C from the terminal, so
+/// roomwrap stops it instead, as bubblewrap's command goes when bwrap is
+/// interrupted.
 unsafe extern "system" fn ignore_interrupts(ctrl_type: u32) -> BOOL {
-    BOOL::from(ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT)
+    let interrupt = ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT;
+    if interrupt {
+        let jobs = OWN_CONSOLE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        for job in jobs.iter() {
+            // STATUS_CONTROL_C_EXIT, what a console program interrupted by
+            // Ctrl+C exits with.
+            unsafe { TerminateJobObject(*job as HANDLE, 0xC000_013A) };
+        }
+    }
+    BOOL::from(interrupt)
+}
+
+/// The jobs of the commands running on a console of their own.
+static OWN_CONSOLE_JOBS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Listed in `OWN_CONSOLE_JOBS` until dropped.
+struct Interruptible(usize);
+
+impl Interruptible {
+    fn new(job: HANDLE) -> Self {
+        let job = job as usize;
+        OWN_CONSOLE_JOBS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(job);
+        Self(job)
+    }
+}
+
+impl Drop for Interruptible {
+    fn drop(&mut self) {
+        let mut jobs = OWN_CONSOLE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = jobs.iter().position(|j| *j == self.0) {
+            jobs.remove(i);
+        }
+    }
 }
 
 /// The standard handles to pass on, made inheritable for the call that
@@ -157,6 +199,80 @@ impl Drop for StdHandles {
     fn drop(&mut self) {
         for (handle, flags) in &self.before {
             unsafe { SetHandleInformation(*handle, HANDLE_FLAG_INHERIT, *flags) };
+        }
+    }
+}
+
+fn is_console(handle: HANDLE) -> bool {
+    let mut mode = 0u32;
+    !handle.is_null() && unsafe { GetConsoleMode(handle, &mut mode) } != 0
+}
+
+/// Pipes standing in for console handles, and the threads that copy
+/// between them and roomwrap's own standard handles.
+#[derive(Default)]
+struct Relays {
+    /// The command's ends, closed in roomwrap once the command has them.
+    child_ends: Vec<OwnedHandle>,
+    output: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Relays {
+    /// A pipe for standard handle `which` (0 input, 1 output, 2 error);
+    /// returns the command's end.
+    fn add(&mut self, which: usize) -> std::io::Result<HANDLE> {
+        use std::io::Read;
+        use std::io::Write;
+        use std::os::windows::io::FromRawHandle;
+
+        let (mut read, mut write): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
+        if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let (ours, theirs) = if which == 0 {
+            (write, read)
+        } else {
+            (read, write)
+        };
+        self.child_ends.push(OwnedHandle(theirs));
+        if unsafe { SetHandleInformation(theirs, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+            unsafe { CloseHandle(ours) };
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut pipe = unsafe { std::fs::File::from_raw_handle(ours as _) };
+        let copy = move |from: &mut dyn Read, to: &mut dyn Write| {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = from.read(&mut buf) {
+                if n == 0 || to.write_all(&buf[..n]).and_then(|()| to.flush()).is_err() {
+                    break;
+                }
+            }
+        };
+        match which {
+            // Not waited for: it ends at the next line typed after the run.
+            0 => {
+                std::thread::spawn(move || copy(&mut std::io::stdin(), &mut pipe));
+            }
+            1 => self.output.push(std::thread::spawn(move || {
+                copy(&mut pipe, &mut std::io::stdout())
+            })),
+            _ => self.output.push(std::thread::spawn(move || {
+                copy(&mut pipe, &mut std::io::stderr())
+            })),
+        }
+        Ok(theirs)
+    }
+
+    /// The command has its ends: close roomwrap's copies, so the output
+    /// pipes end when the command's side closes.
+    fn started(&mut self) {
+        self.child_ends.clear();
+    }
+
+    /// Wait for what the command wrote to be passed on.
+    fn finish(self) {
+        for thread in self.output {
+            let _ = thread.join();
         }
     }
 }
@@ -229,11 +345,29 @@ pub(crate) unsafe fn run_in_container(
     cwd: &Path,
     env: &[(OsString, OsString)],
     desktop: Option<*mut u16>,
+    new_session: bool,
 ) -> Result<u32, Error> {
     let job = create_kill_on_close_job()?;
 
     let std = StdHandles::take();
-    let std_handles = std.handles;
+    let mut std_handles = std.handles;
+    // A command attached to roomwrap's console could read what the console
+    // showed, type into it, and send Ctrl+Break to every process on it. It
+    // gets a hidden console of its own whenever none of its standard
+    // handles is a console, and with --new-session always: then any console
+    // handle is swapped for a pipe that roomwrap relays.
+    let consoles = std_handles.map(is_console);
+    let own_console = new_session || !consoles.iter().any(|c| *c);
+    let mut relays = Relays::default();
+    if new_session {
+        for (i, console) in consoles.iter().enumerate() {
+            if *console {
+                std_handles[i] = relays
+                    .add(i)
+                    .map_err(|e| Error::Setup(format!("relay: {e}")))?;
+            }
+        }
+    }
     let mut inherited: Vec<HANDLE> = Vec::new();
     for handle in std_handles {
         if !handle.is_null() && !inherited.contains(&handle) {
@@ -299,7 +433,9 @@ pub(crate) unsafe fn run_in_container(
             std::ptr::null(),
             std::ptr::null(),
             BOOL::from(inherit_handles),
-            CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+            CREATE_UNICODE_ENVIRONMENT
+                | EXTENDED_STARTUPINFO_PRESENT
+                | if own_console { CREATE_NO_WINDOW } else { 0 },
             env_block.as_ptr() as *const c_void,
             cwd_w.as_ptr(),
             &si.StartupInfo,
@@ -314,6 +450,8 @@ pub(crate) unsafe fn run_in_container(
         return Err(Error::Spawn(format!("{}: {err}", argv[0])));
     }
     drop(std);
+    relays.started();
+    let interruptible = own_console.then(|| Interruptible::new(job.0));
     let process = OwnedHandle(pi.hProcess);
     drop(OwnedHandle(pi.hThread));
 
@@ -330,8 +468,11 @@ pub(crate) unsafe fn run_in_container(
             last_error()
         )));
     }
-    // Dropping `job` kills anything the command left running.
+    // Dropping `job` kills anything the command left running, which also
+    // closes what is left of the output pipes.
+    drop(interruptible);
     drop(job);
+    relays.finish();
     Ok(code)
 }
 
