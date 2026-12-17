@@ -153,6 +153,32 @@ pub fn format_last_error(err: i32) -> String {
     }
 }
 
+/// The user's local app data folder, as Windows has it for this user,
+/// whatever the environment says.
+pub fn local_app_data() -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+
+    let mut path: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: Windows writes a string it allocated, freed below.
+    let hr =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, std::ptr::null_mut(), &mut path) };
+    if path.is_null() {
+        return None;
+    }
+    let out = (hr >= 0).then(|| {
+        // SAFETY: a NUL-terminated wide string from Windows.
+        let len = (0..).take_while(|&i| unsafe { *path.add(i) } != 0).count();
+        let wide = unsafe { std::slice::from_raw_parts(path, len) };
+        std::path::PathBuf::from(std::ffi::OsString::from_wide(wide))
+    });
+    // SAFETY: the string SHGetKnownFolderPath allocated.
+    unsafe { CoTaskMemFree(path as *const _) };
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::argv_to_command_line;

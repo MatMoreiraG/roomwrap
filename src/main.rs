@@ -248,21 +248,7 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
                 };
                 policy = policy.rule(src, access);
             }
-            "--remount-ro" => {
-                // bwrap only makes what is there read-only: a hidden path
-                // stays hidden, and a path no rule gives is refused.
-                let path = value(&mut iter, flag)?;
-                let key = lexical_key(&path);
-                let covering = policy.rules().iter().rev().find(|rule| {
-                    let root = lexical_key(&rule.path.to_string_lossy());
-                    key == root || Path::new(&key).starts_with(Path::new(&root))
-                });
-                match covering.map(|rule| rule.access) {
-                    None => return Err(format!("{flag} {path}: no rule gives this path")),
-                    Some(Access::ReadWrite) => policy = policy.ro_bind(path),
-                    Some(_) => {}
-                }
-            }
+            "--remount-ro" => policy = policy.remount_ro(value(&mut iter, flag)?),
             "--tmpfs" | "--hide" => policy = policy.hide(value(&mut iter, flag)?),
             "--unshare-net" | "--unshare-all" => policy = policy.network(Network::Deny),
             "--share-net" => policy = policy.network(Network::Allow),

@@ -10,11 +10,15 @@
 //! macOS' own folders and what the rules give it. Every run gets its own
 //! temp folder, deleted after the run, in TMPDIR, TMP and TEMP.
 //!
-//! When roomwrap's standard input is not a terminal, the command runs in a
-//! session of its own, with no terminal to type into, and the whole process
-//! group is killed when the command exits, when roomwrap is told to stop, or
-//! when roomwrap's parent dies. Only standard input, output and error are
-//! passed on; every other open file is closed for the command.
+//! When roomwrap's standard input is not a terminal, or with
+//! `--new-session`, the command runs in a session of its own, with no
+//! terminal to type into, and the whole process group is killed when the
+//! command exits, when roomwrap is told to stop, or when roomwrap's parent
+//! dies. Once the command has exited, every process still running under the
+//! run's profile is killed too, wherever it went. Only standard input,
+//! output and error are passed on; every other open file is closed for the
+//! command, and a terminal it may only write to is opened again for
+//! writing.
 
 use std::ffi::CString;
 use std::ffi::OsString;
@@ -35,23 +39,122 @@ use crate::ExitCode;
 use crate::Policy;
 use crate::sys::seatbelt;
 
-/// The terminals roomwrap's standard input, output and error are on.
-fn terminals() -> Vec<PathBuf> {
-    let mut ttys: Vec<PathBuf> = Vec::new();
-    for fd in 0..3 {
-        let mut buf = [0 as libc::c_char; 128];
-        // SAFETY: ttyname_r writes at most buf.len() bytes, NUL included.
-        let ok = unsafe { libc::ttyname_r(fd, buf.as_mut_ptr(), buf.len()) } == 0;
-        if ok {
-            // SAFETY: ttyname_r succeeded, so buf holds a C string.
-            let name = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
-            let path = PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes()));
-            if !ttys.contains(&path) {
-                ttys.push(path);
-            }
+/// The terminal file descriptor `fd` is on, if any.
+fn terminal(fd: libc::c_int) -> Option<PathBuf> {
+    let mut buf = [0 as libc::c_char; 128];
+    // SAFETY: ttyname_r writes at most buf.len() bytes, NUL included.
+    if unsafe { libc::ttyname_r(fd, buf.as_mut_ptr(), buf.len()) } != 0 {
+        return None;
+    }
+    // SAFETY: ttyname_r succeeded, so buf holds a C string.
+    let name = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes())))
+}
+
+/// The terminals roomwrap's standard input, output and error are on, each
+/// with whether the command may read it: only the input's.
+fn terminals() -> Vec<(PathBuf, bool)> {
+    let input = terminal(0);
+    let mut ttys: Vec<(PathBuf, bool)> = Vec::new();
+    for tty in [terminal(0), terminal(1), terminal(2)]
+        .into_iter()
+        .flatten()
+    {
+        if !ttys.iter().any(|(seen, _)| *seen == tty) {
+            let readable = input.as_ref() == Some(&tty);
+            ttys.push((tty, readable));
         }
     }
     ttys
+}
+
+/// For standard output or error on a terminal the command may not read: the
+/// terminal opened again for writing only, so the command can't read keys
+/// through it.
+fn write_only(fd: libc::c_int) -> Result<Option<std::fs::File>, Error> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(tty) = terminal(fd) else {
+        return Ok(None);
+    };
+    if terminal(0).as_ref() == Some(&tty) {
+        return Ok(None);
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(&tty)
+        .map(Some)
+        .map_err(|e| Error::Setup(format!("{}: {e}", tty.display())))
+}
+
+unsafe extern "C" {
+    /// From libsandbox, part of libSystem: whether `pid` may do
+    /// `operation`; 0 for yes, 1 for no. With no operation, whether it is
+    /// sandboxed at all.
+    fn sandbox_check(
+        pid: libc::pid_t,
+        operation: *const libc::c_char,
+        filter: libc::c_int,
+        ...
+    ) -> libc::c_int;
+}
+
+const SANDBOX_FILTER_NONE: libc::c_int = 0;
+const SANDBOX_FILTER_PATH: libc::c_int = 1;
+const SANDBOX_CHECK_NO_REPORT: libc::c_int = 0x4000_0000;
+
+/// Whether `pid` runs under this run's profile (see `seatbelt::RunMark`).
+fn in_run(pid: libc::pid_t, yes: &CString, no: &CString) -> bool {
+    let op = c"file-read-xattr".as_ptr();
+    let filter = SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT;
+    // SAFETY: plain queries, with valid C strings.
+    unsafe {
+        sandbox_check(pid, std::ptr::null(), SANDBOX_FILTER_NONE) > 0
+            && sandbox_check(pid, op, filter, yes.as_ptr()) == 0
+            && sandbox_check(pid, op, filter, no.as_ptr()) == 1
+    }
+}
+
+/// Kill every process still running under this run's profile, wherever it
+/// went: another process group, another session, adopted by launchd. Goes
+/// on until none is left, so one forking as it dies is caught too.
+fn kill_leftovers(mark: &seatbelt::RunMark) {
+    let (Ok(yes), Ok(no)) = (
+        CString::new(mark.yes.as_os_str().as_bytes()),
+        CString::new(mark.no.as_os_str().as_bytes()),
+    ) else {
+        return;
+    };
+    // SAFETY: getpid has no preconditions.
+    let me = unsafe { libc::getpid() };
+    let mut pids: Vec<libc::pid_t> = vec![0; 8192];
+    for _ in 0..400 {
+        let bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+        // SAFETY: the buffer holds `bytes` bytes.
+        let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        if n < 0 {
+            return;
+        }
+        let n = n as usize;
+        if n >= pids.len() {
+            pids.resize(n * 2, 0);
+            continue;
+        }
+        let found: Vec<libc::pid_t> = pids[..n]
+            .iter()
+            .copied()
+            .filter(|&pid| pid > 1 && pid != me && in_run(pid, &yes, &no))
+            .collect();
+        if found.is_empty() {
+            return;
+        }
+        for pid in found {
+            // SAFETY: a process of this run.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    eprintln!("roomwrap: warning: processes of the command were still starting after it ended");
 }
 
 /// macOS' own tool that applies a profile and runs a command under it.
@@ -111,7 +214,13 @@ fn resolve_rules(policy: &Policy) -> Result<Vec<(PathBuf, Access)>, Error> {
         }
         out.push((utf8(real, &rule.path)?, rule.access));
     }
-    Ok(out)
+    let mut remounts = Vec::new();
+    for (at, path) in &policy.remounts {
+        let real = real_path(path)
+            .map_err(|e| Error::InvalidPolicy(format!("--remount-ro {}: {e}", path.display())))?;
+        remounts.push((*at, utf8(real, path)?));
+    }
+    crate::policy::apply_remounts(out, remounts, covers)
 }
 
 fn covers(root: &Path, path: &Path) -> bool {
@@ -477,6 +586,13 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
         &temp.0,
     )?;
     let temp_dir = temp_path.to_str().unwrap_or_default().to_owned();
+    // Named after the run's own temp folder, which no other run has.
+    let mark = seatbelt::RunMark::new(
+        temp_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default(),
+    );
     rules.push((temp_path, Access::ReadWrite));
     let rules = crate::policy::drop_covered(rules, covers);
     let linked = linked_elsewhere(&rules);
@@ -495,6 +611,7 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
         policy.network,
         policy.desktop,
         &terminals(),
+        &mark,
     );
 
     let mut base: Vec<(OsString, OsString)> = std::env::vars_os().collect();
@@ -534,6 +651,12 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
         .env_clear()
         .envs(env)
         .current_dir(&cwd);
+    if let Some(out) = write_only(libc::STDOUT_FILENO)? {
+        child.stdout(out);
+    }
+    if let Some(err) = write_only(libc::STDERR_FILENO)? {
+        child.stderr(err);
+    }
     // SAFETY: the closure runs in the forked child before exec and only
     // makes system calls, into memory made before the fork.
     unsafe {
@@ -572,6 +695,9 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
         // roomwrap can no longer wait for is stopped.
         kill_target(target, libc::SIGKILL);
     }
+    // And whatever left the group, or the session: nothing of the run
+    // outlives it.
+    kill_leftovers(&mark);
     drop(watch);
     drop(registered);
     drop(temp);

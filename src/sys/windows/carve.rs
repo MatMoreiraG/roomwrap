@@ -165,24 +165,59 @@ fn flags(ace: &[u8]) -> u8 {
     ace[1]
 }
 
-/// Whether `ace` is a plain allow or deny ACE for one of `sids`.
-unsafe fn is_for(ace: &[u8], sids: &[*mut c_void]) -> bool {
-    if ace[0] != ACCESS_ALLOWED_ACE_TYPE && ace[0] != ACCESS_DENIED_ACE_TYPE {
-        return false;
+/// The SID in `ace`, for every kind of allow and deny ACE (plain, object,
+/// callback, callback object), when it fits in the ACE.
+fn sid_of(ace: &[u8]) -> Option<&[u8]> {
+    let header = std::mem::size_of::<ACE_HEADER>();
+    // After the header, the access mask; object ACEs then have flags and up
+    // to two GUIDs.
+    let start = match ace.first()? {
+        0 | 1 | 9 | 10 => header + 4,
+        5 | 6 | 11 | 12 => {
+            let flags = u32::from_le_bytes(ace.get(header + 4..header + 8)?.try_into().ok()?);
+            header + 8 + 16 * (flags & 1 != 0) as usize + 16 * (flags & 2 != 0) as usize
+        }
+        _ => return None,
+    };
+    let sid = ace.get(start..)?;
+    let count = *sid.get(1)? as usize;
+    if sid.first() != Some(&1) || sid.len() < 8 + 4 * count {
+        return None;
     }
-    // ACE_HEADER, then the access mask, then the SID.
-    let sid = ace[std::mem::size_of::<ACE_HEADER>() + 4..].as_ptr() as *mut c_void;
+    Some(&sid[..8 + 4 * count])
+}
+
+/// Whether `ace` allows something: plain, object, callback or callback
+/// object.
+fn is_allow(ace: &[u8]) -> bool {
+    matches!(ace.first(), Some(0 | 5 | 9 | 11))
+}
+
+/// Whether `ace`, of any allow or deny kind, is for one of `sids`.
+unsafe fn is_for(ace: &[u8], sids: &[*mut c_void]) -> bool {
+    let Some(sid) = sid_of(ace) else {
+        return false;
+    };
+    let sid = sid.as_ptr() as *mut c_void;
     sids.iter().any(|s| unsafe { EqualSid(sid, *s) } != 0)
 }
 
-/// Whether `ace` allows a capability SID (`S-1-15-3-...`), the kind each
-/// roomwrap rule is granted to.
-fn allows_a_capability(ace: &[u8]) -> bool {
-    if ace[0] != ACCESS_ALLOWED_ACE_TYPE || !valid_ace(ace) {
-        return false;
+/// For an app package SID (`S-1-15-...`), its first subauthority: 2 for
+/// packages and containers, 3 for capabilities.
+fn app_package_kind(sid: &[u8]) -> Option<u32> {
+    if sid.len() >= 12 && sid[1] >= 1 && sid[2..8] == [0, 0, 0, 0, 0, 15] {
+        Some(u32::from_le_bytes([sid[8], sid[9], sid[10], sid[11]]))
+    } else {
+        None
     }
-    let sid = &ace[std::mem::size_of::<ACE_HEADER>() + 4..];
-    sid[1] >= 1 && sid[2..8] == [0, 0, 0, 0, 0, 15] && sid[8..12] == 3u32.to_le_bytes()
+}
+
+/// Whether `ace` allows an app package SID of one of the given kinds.
+fn allows_app_package(ace: &[u8], kinds: &[u32]) -> bool {
+    is_allow(ace)
+        && sid_of(ace)
+            .and_then(app_package_kind)
+            .is_some_and(|kind| kinds.contains(&kind))
 }
 
 /// An ACL holding `aces`, in a DWORD-aligned buffer.
@@ -470,10 +505,10 @@ fn live_holders(dir: &Path) -> Result<Vec<String>> {
 /// One lock for every cut by this user, held while a cut is taken or let go:
 /// a lock on a file next to the state it guards, so it covers every session
 /// that shares the state, and the system lets go of it when a run dies.
-struct Lock(#[allow(dead_code)] std::fs::File);
+pub struct Lock(#[allow(dead_code)] std::fs::File);
 
 impl Lock {
-    fn take() -> Result<Self> {
+    pub fn take() -> Result<Self> {
         let root = state_root();
         std::fs::create_dir_all(&root)?;
         let file = std::fs::OpenOptions::new()
@@ -581,21 +616,28 @@ fn put_back(path: &Path, id: &Id, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The ACEs a cut path keeps: every ACE that is not for `sids`, the inherited
-/// ones made explicit, after the explicit ones, in the order Windows
-/// evaluates them.
+/// The ACEs a cut path keeps: every ACE that is not for `sids` and does
+/// not let in another app container, the inherited ones made explicit, after
+/// the explicit ones, in the order Windows evaluates them.
 unsafe fn cut(all: &[Vec<u8>], sids: &[*mut c_void]) -> Vec<Vec<u8>> {
+    // Its own grants to packages and containers go too: a container of a
+    // fixed name, such as a loopback one, could hold one. Its own capability
+    // grants stay; they are other runs' rules on this very path.
     let mut kept: Vec<Vec<u8>> = all
         .iter()
-        .filter(|ace| flags(ace) & INHERITED_ACE == 0 && !unsafe { is_for(ace, sids) })
+        .filter(|ace| {
+            flags(ace) & INHERITED_ACE == 0
+                && !unsafe { is_for(ace, sids) }
+                && !allows_app_package(ace, &[2])
+        })
         .cloned()
         .collect();
     for ace in all.iter().filter(|ace| flags(ace) & INHERITED_ACE != 0) {
-        // No capability grant is copied in: a copy made for this run would
-        // outlast it as the path's own, and let in a later run with other
-        // rules that holds that capability. Other runs lose what they
-        // inherited here until the cut is put back.
-        if unsafe { is_for(ace, sids) } || allows_a_capability(ace) {
+        // No grant to an app container or a capability is copied in: a copy
+        // made for this run would outlast it as the path's own, and let in a
+        // later run with other rules that holds that capability. Other runs
+        // lose what they inherited here until the cut is put back.
+        if unsafe { is_for(ace, sids) } || allows_app_package(ace, &[2, 3]) {
             continue;
         }
         let mut copy = ace.clone();
@@ -606,12 +648,21 @@ unsafe fn cut(all: &[Vec<u8>], sids: &[*mut c_void]) -> Vec<Vec<u8>> {
 }
 
 /// Take every ACE for `sids` off the object `id` at `path`, inherited or
-/// not, until the returned carve is restored. Returns `None` when it has none
-/// of them.
+/// not, with every grant to another app container, until the returned carve
+/// is restored. The path is cut even when nothing on it lets this run in
+/// now, so a cut above it that another run lets go of can't let this run in
+/// later. Returns `None` only when nothing would change and nothing can come
+/// in: its DACL inherits nothing, or `may_skip` (no rule of this run is
+/// above it) and its DACL can't be changed.
 ///
 /// # Safety
 /// Every pointer in `sids` must point to a valid SID.
-pub unsafe fn carve(path: &Path, id: &Id, sids: &[*mut c_void]) -> Result<Option<Carve>> {
+pub unsafe fn carve(
+    path: &Path,
+    id: &Id,
+    sids: &[*mut c_void],
+    may_skip: bool,
+) -> Result<Option<Carve>> {
     let _lock = Lock::take()?;
     let dir = state_dir(path, id);
     let file = open_same(path, id)?.ok_or_else(|| anyhow!("changed while setting up"))?;
@@ -641,8 +692,12 @@ pub unsafe fn carve(path: &Path, id: &Id, sids: &[*mut c_void]) -> Result<Option
             }
         }
         Err(_) if !dir.join("state").exists() => {
-            if !all.iter().any(|ace| unsafe { is_for(ace, sids) }) {
-                // Nothing on it lets this run in.
+            let lets_in = all
+                .iter()
+                .any(|ace| (unsafe { is_for(ace, sids) }) || allows_app_package(ace, &[2, 3]));
+            if !lets_in && protected {
+                // Nothing on it lets this run in, and nothing can come in
+                // from above.
                 return Ok(None);
             }
             std::fs::create_dir_all(&dir)?;
@@ -661,6 +716,11 @@ pub unsafe fn carve(path: &Path, id: &Id, sids: &[*mut c_void]) -> Result<Option
             if let Err(e) = unsafe { write_dacl(&file, &kept, PROTECTED_DACL_SECURITY_INFORMATION) }
             {
                 let _ = std::fs::remove_dir_all(&dir);
+                if !lets_in && may_skip {
+                    // Not ours to change, say a system folder, and nothing
+                    // of this run is above it to come in.
+                    return Ok(None);
+                }
                 return Err(e);
             }
         }
@@ -709,6 +769,45 @@ mod tests {
         let mut ace = vec![ACCESS_ALLOWED_ACE_TYPE, 0, 20, 0, mask, 0, 0, 0];
         ace.extend_from_slice(&[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
         ace
+    }
+
+    /// An ACE of `kind` for `S-1-15-<sub>-7`, with object flags `object`
+    /// for the object kinds.
+    fn package_ace(kind: u8, sub: u32, object: u32) -> Vec<u8> {
+        let mut body = vec![0xff, 0, 0, 0];
+        if matches!(kind, 5 | 6 | 11 | 12) {
+            body.extend_from_slice(&object.to_le_bytes());
+            body.extend(std::iter::repeat_n(0xaa, 16 * object.count_ones() as usize));
+        }
+        body.extend_from_slice(&[1, 2, 0, 0, 0, 0, 0, 15]);
+        body.extend_from_slice(&sub.to_le_bytes());
+        body.extend_from_slice(&7u32.to_le_bytes());
+        if matches!(kind, 9 | 11) {
+            body.extend_from_slice(b"appdata");
+        }
+        let size = (4 + body.len()) as u16;
+        let mut ace = vec![kind, 0];
+        ace.extend_from_slice(&size.to_le_bytes());
+        ace.extend(body);
+        ace
+    }
+
+    #[test]
+    fn grants_to_app_packages_are_found_in_every_kind_of_ace() {
+        for kind in [0u8, 5, 9, 11] {
+            for object in [0u32, 1, 3] {
+                assert!(allows_app_package(&package_ace(kind, 3, object), &[3]));
+                assert!(allows_app_package(&package_ace(kind, 2, object), &[2, 3]));
+                assert!(!allows_app_package(&package_ace(kind, 2, object), &[3]));
+            }
+        }
+        // Denies allow nothing; other authorities are not app packages.
+        assert!(!allows_app_package(&package_ace(1, 3, 0), &[3]));
+        assert!(!allows_app_package(&ace(1), &[2, 3]));
+        // A SID that does not fit is no SID.
+        let mut short = package_ace(0, 3, 0);
+        short.truncate(14);
+        assert!(sid_of(&short).is_none());
     }
 
     #[test]

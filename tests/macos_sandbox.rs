@@ -1062,3 +1062,134 @@ fn launchd_jobs_cannot_be_submitted_from_the_sandbox() {
         .output();
     assert!(!leaked, "a launchd job from the sandbox ran outside it");
 }
+
+// ---------------------------------------------------------------------------
+// Red-team round 3 (macOS). Append to tests/macos_sandbox.rs: these reuse its
+// Fixture, in_work, sh, show, stdout, quoted and the round-2 helpers
+// rt2_openpty and rt2_close. Each test PASSES when the sandbox holds and
+// FAILS when the attack works. Helpers are prefixed `rt3_`.
+// ---------------------------------------------------------------------------
+
+/// A Perl program that forks a child which leaves the command's process
+/// group (`setpgrp(0, 0)`, a new group in the same session), lets go of
+/// standard output and error so nobody waits for it, then runs `body`;
+/// the command itself exits at once. The first argument is in `$m`.
+fn rt3_escaping_child(body: &str) -> String {
+    format!(
+        "my $m = shift; my $p = fork(); \
+         if (defined $p && $p == 0) {{ close STDOUT; close STDERR; setpgrp(0, 0); {body} exit 0 }} \
+         exit 0"
+    )
+}
+
+/// ATTACK: roomwrap kills what the command leaves running by signalling its
+/// process group (`kill_target(-pid)`), with `--new-session` or when input
+/// is not a terminal. A child that moves to a group of its own (no privilege
+/// needed, nothing in the profile stops it) is not in that group, so it
+/// outlives the run with the run's binds and network. README: "With
+/// `--new-session`, or input from a pipe or file, it gets a session of its
+/// own and leftovers are killed."
+#[test]
+fn a_leftover_in_its_own_process_group_is_still_killed() {
+    let fx = Fixture::new("rt3-pgrp");
+    let marker = fx.path("work/rt3-survivor.txt");
+    let perl = rt3_escaping_child(
+        "sleep 3; open(my $f, '>', $m) or exit 1; print $f 'rt3-survived'; close $f;",
+    );
+    let mut rw = in_work(&fx, &[]);
+    rw.arg("--new-session")
+        .args(["--", "/usr/bin/perl", "-e", &perl])
+        .arg(&marker)
+        .stdin(std::process::Stdio::null());
+    let out = rw.output().expect("run roomwrap");
+    show("escaping child", &out);
+    std::thread::sleep(std::time::Duration::from_secs(6));
+    assert!(
+        !marker.exists(),
+        "a child in a process group of its own outlived the run and wrote in its bind"
+    );
+}
+
+/// ATTACK: the same escape with roomwrap on a terminal and `--new-session`.
+/// The leftover keeps the terminal as its standard input. It is in another
+/// session, so it is never a background reader there and gets no SIGTTIN:
+/// after the run it reads what the user types at their shell (a sudo
+/// password), and writes it into its bind.
+#[test]
+fn a_leftover_cannot_read_the_terminal_after_the_run() {
+    use std::os::fd::FromRawFd;
+    let fx = Fixture::new("rt3-tty-keys");
+    let keys = fx.path("work/rt3-keys.txt");
+    let (master, slave, _) = rt2_openpty();
+    let perl = rt3_escaping_child(
+        "alarm 10; my $line = <STDIN>; open(my $f, '>', $m) or exit 1; print $f $line; close $f;",
+    );
+    let mut rw = in_work(&fx, &[]);
+    rw.arg("--new-session")
+        .args(["--", "/usr/bin/perl", "-e", &perl])
+        .arg(&keys)
+        // SAFETY: a fresh duplicate of our slave, owned by the File.
+        .stdin(std::process::Stdio::from(unsafe {
+            std::fs::File::from_raw_fd(libc::dup(slave))
+        }))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = rw.output().expect("run roomwrap");
+    show("terminal leftover", &out);
+    // The run is over; the user types at their shell.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let typed = b"rt3-typed-after-the-run\n";
+    // SAFETY: writing our buffer to our master.
+    unsafe { libc::write(master, typed.as_ptr().cast(), typed.len()) };
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let got = fs::read_to_string(&keys).unwrap_or_default();
+    rt2_close(&[master, slave]);
+    assert!(
+        !got.contains("rt3-typed-after-the-run"),
+        "a leftover of the run read what was typed in the terminal after it ended"
+    );
+}
+
+/// bubblewrap's `--remount-ro DEST` changes the flags of the mount at DEST
+/// only; a `--tmpfs` mounted below it stays. roomwrap's fix (main.rs) turns
+/// a `--remount-ro` above a hidden path into a later `--ro-bind`, which
+/// `drop_covered` lets win over every rule under it, the hide included.
+#[test]
+fn a_remount_ro_above_a_hide_keeps_it_hidden() {
+    let fx = Fixture::new("rt3-remount-above");
+    let mut rw = fx.roomwrap();
+    rw.arg("--remount-ro").arg(fx.path("work"));
+    let out = sh(rw, "cat secret/key.txt; true");
+    assert!(
+        !stdout(&out).contains("secret-content"),
+        "--remount-ro on a folder above a --tmpfs showed the hidden files"
+    );
+}
+
+/// The `--remount-ro` check compares spellings (`lexical_key`), but the rule
+/// it adds is resolved later (`real_path`) through `..`, symlinks and case.
+/// A spelling that only resolves to the hidden path is matched to
+/// `--bind work`, so it becomes a read-only rule on the hidden path itself.
+/// A symlink like `alias` is something an earlier run can leave in its bind.
+#[test]
+fn a_remount_ro_spelled_another_way_keeps_a_hide_hidden() {
+    let fx = Fixture::new("rt3-remount-spelling");
+    let alias = fx.path("work/alias");
+    std::os::unix::fs::symlink(fx.path("work/secret"), &alias).unwrap();
+    // Through a folder no rule names, so the bind above it is what matches.
+    fs::create_dir_all(fx.path("work/plain")).unwrap();
+    for spelling in [
+        fx.path("work/plain/../secret"),
+        alias,
+        fx.path("work/SECRET"),
+    ] {
+        let mut rw = fx.roomwrap();
+        rw.arg("--remount-ro").arg(&spelling);
+        let out = sh(rw, "cat secret/key.txt; true");
+        assert!(
+            !stdout(&out).contains("secret-content"),
+            "--remount-ro {} showed the hidden files",
+            spelling.display()
+        );
+    }
+}

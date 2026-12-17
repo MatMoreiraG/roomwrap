@@ -87,9 +87,19 @@ fn resolve_rules(policy: &Policy) -> Result<(Vec<(PathBuf, Access)>, Pins), Erro
                 rule.path.display()
             )));
         }
+        refuse_unreachable(&rule.path, &canonical)?;
         pins.0.insert(canonical.clone(), pinned);
         out.push((canonical, rule.access));
     }
+    let mut remounts = Vec::new();
+    for (at, path) in &policy.remounts {
+        let (canonical, pinned) = object::pin(path)
+            .map_err(|e| Error::InvalidPolicy(format!("--remount-ro {}: {e:#}", path.display())))?;
+        refuse_unreachable(path, &canonical)?;
+        pins.0.insert(canonical.clone(), pinned);
+        remounts.push((*at, canonical));
+    }
+    let mut out = crate::policy::apply_remounts(out, remounts, contains)?;
     // The command must not reach roomwrap's own state, where other runs keep
     // their holds and saved permissions: a write there could make another
     // run put a cut back early, and even a read handle could hold the lock
@@ -114,28 +124,59 @@ fn resolve_rules(policy: &Policy) -> Result<(Vec<(PathBuf, Access)>, Pins), Erro
     Ok((out, pins))
 }
 
-/// Where roomwrap keeps state shared between runs of this user.
-pub(crate) fn state_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("roomwrap")
+/// Refuse a rule on a network path, which no app container can reach and
+/// whose name roomwrap can't match with the local one of the same folder,
+/// and a rule inside roomwrap's own state, where other runs keep their holds
+/// and saved permissions.
+fn refuse_unreachable(given: &Path, canonical: &Path) -> Result<(), Error> {
+    let text = canonical.to_string_lossy();
+    let local = text.starts_with(r"\\?\") && !text[4..].to_ascii_uppercase().starts_with(r"UNC\");
+    if text.starts_with(r"\\") && !local {
+        return Err(Error::InvalidPolicy(format!(
+            "{}: network paths are not supported; the command could not reach them",
+            given.display()
+        )));
+    }
+    let state = state_dir();
+    if state_under(&state, canonical) {
+        return Err(Error::InvalidPolicy(format!(
+            "{}: inside roomwrap's own state",
+            given.display()
+        )));
+    }
+    Ok(())
 }
 
-/// Whether the state folder, which may not exist yet, lies in `root`.
-/// Compared regardless of case, so a doubt hides it.
-fn state_under(root: &Path, state: &Path) -> bool {
-    let state = dunce::canonicalize(state)
-        .or_else(|_| {
-            state
-                .parent()
-                .map(dunce::canonicalize)
-                .unwrap_or_else(|| Ok(state.to_path_buf()))
-                .map(|p| p.join("roomwrap"))
+/// Where roomwrap keeps state shared between runs of this user: the user's
+/// local app data folder, asked of Windows rather than read from the
+/// environment, so every run of the user finds the same one.
+pub(crate) fn state_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        winutil::local_app_data()
+            .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+            .unwrap_or_else(std::env::temp_dir)
+            .join("roomwrap")
+    })
+    .clone()
+}
+
+/// `path` in its spelling on disk; for a path not there yet, its parent's
+/// spelling and its name.
+fn on_disk(path: &Path) -> PathBuf {
+    dunce::canonicalize(path)
+        .or_else(|e| match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => dunce::canonicalize(parent).map(|p| p.join(name)),
+            _ => Err(e),
         })
-        .unwrap_or_else(|_| state.to_path_buf());
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether `path`, which may not exist yet, lies in `root`. Compared
+/// regardless of case, so a doubt counts as inside.
+fn state_under(root: &Path, path: &Path) -> bool {
     let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
-    lower(&state).starts_with(lower(root))
+    lower(&on_disk(path)).starts_with(lower(&on_disk(root)))
 }
 
 /// Whether `path` is `root` or under it. Both are spelled as on disk, so
@@ -195,9 +236,11 @@ const ALL_RESTRICTED_APP_PACKAGES: &str = "S-1-15-2-2";
 fn run_acls(
     rules: &[(PathBuf, Access)],
     caps: &[(PathBuf, Sid)],
+    held: &[*mut c_void],
     pins: &Pins,
 ) -> Result<RunAcls, Error> {
-    // Grants to every app container would let this one in too.
+    // Grants to every app container would let this one in too, and so would
+    // grants to the capabilities every run holds.
     let broad: Vec<Sid> = [ALL_APP_PACKAGES, ALL_RESTRICTED_APP_PACKAGES]
         .iter()
         .map(|sid| Sid::from_string(sid))
@@ -206,8 +249,7 @@ fn run_acls(
     for (path, access) in rules {
         let needed = match access {
             // Even with no rule above it: what every app container may read
-            // must be cut too. Where nothing lets the container in, the cut
-            // finds nothing to take and changes nothing.
+            // must be cut too.
             Access::Hidden => true,
             Access::ReadOnly => writable_above(rules, path),
             Access::ReadWrite => false,
@@ -215,13 +257,18 @@ fn run_acls(
         if !needed {
             continue;
         }
-        let sids: Vec<*mut c_void> = caps
+        let above: Vec<*mut c_void> = caps
             .iter()
             .filter(|(root, _)| root != path && contains(root, path))
             .map(|(_, sid)| sid.as_ptr())
-            .chain(broad.iter().map(Sid::as_ptr))
             .collect();
-        if let Some(c) = unsafe { carve::carve(path, pins.id(path), &sids) }
+        let may_skip = above.is_empty();
+        let sids: Vec<*mut c_void> = above
+            .into_iter()
+            .chain(broad.iter().map(Sid::as_ptr))
+            .chain(held.iter().copied())
+            .collect();
+        if let Some(c) = unsafe { carve::carve(path, pins.id(path), &sids, may_skip) }
             .map_err(|e| setup_error("cut off", path, e))?
         {
             acls.carves.push(c);
@@ -237,6 +284,9 @@ fn prepare(
     rules: &[(PathBuf, Access)],
     pins: &Pins,
 ) -> Result<Vec<(PathBuf, Sid)>, Error> {
+    // Under the lock cuts are taken with, so a grant written here never
+    // puts back an ACL another run is cutting.
+    let _lock = carve::Lock::take().map_err(|e| Error::Setup(format!("lock: {e:#}")))?;
     let mut caps = Vec::new();
     for (path, access) in rules {
         if *access == Access::Hidden {
@@ -377,10 +427,7 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
     let cwd = working_dir(command, &rules)?;
     let container = Container::create(policy)?;
     let rule_caps = prepare(&policy.profile, &rules, &pins)?;
-    let acls = run_acls(&rules, &rule_caps, &pins)?;
-
     let nul = Sid::capability(NUL_CAPABILITY)?;
-    unsafe { acl::allow_null_device(nul.as_ptr()) }.map_err(|e| Error::Setup(format!("{e:#}")))?;
     let network: Vec<Sid> = match policy.network {
         Network::Allow => appcontainer::NETWORK_CAPABILITIES
             .iter()
@@ -388,6 +435,13 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
             .collect::<Result<_, _>>()?,
         Network::Deny => Vec::new(),
     };
+    let held: Vec<*mut c_void> = std::iter::once(nul.as_ptr())
+        .chain(network.iter().map(Sid::as_ptr))
+        .chain(std::iter::once(container.sid.as_ptr()))
+        .collect();
+    let acls = run_acls(&rules, &rule_caps, &held, &pins)?;
+
+    unsafe { acl::allow_null_device(nul.as_ptr()) }.map_err(|e| Error::Setup(format!("{e:#}")))?;
     let mut caps: Vec<*mut c_void> = rule_caps.iter().map(|(_, sid)| sid.as_ptr()).collect();
     caps.push(nul.as_ptr());
     caps.extend(network.iter().map(Sid::as_ptr));
@@ -421,8 +475,19 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
 
 pub(crate) fn revoke(policy: &Policy) -> Result<(), Error> {
     let mut failures = Vec::new();
-    for rule in &policy.rules {
-        let (path, pinned) = match object::pin(&rule.path) {
+    // A remount leaves a read-only grant, as a read-only rule does.
+    let rules = policy
+        .rules
+        .iter()
+        .map(|rule| (&rule.path, rule.access))
+        .chain(
+            policy
+                .remounts
+                .iter()
+                .map(|(_, path)| (path, Access::ReadOnly)),
+        );
+    for (rule_path, access) in rules {
+        let (path, pinned) = match object::pin(rule_path) {
             Ok(pinned) => pinned,
             // Only a path that is really not there is skipped.
             Err(e)
@@ -432,12 +497,12 @@ pub(crate) fn revoke(policy: &Policy) -> Result<(), Error> {
                 continue;
             }
             Err(e) => {
-                failures.push(format!("{}: {e:#}", rule.path.display()));
+                failures.push(format!("{}: {e:#}", rule_path.display()));
                 continue;
             }
         };
-        let result = capability(&policy.profile, CapKind::of(rule.access), &path, &pinned.id)
-            .and_then(|sid| {
+        let result =
+            capability(&policy.profile, CapKind::of(access), &path, &pinned.id).and_then(|sid| {
                 unsafe { acl::remove_explicit_aces(&path, sid.as_ptr()) }
                     .map_err(|e| Error::Setup(format!("{}: {e:#}", path.display())))
             });

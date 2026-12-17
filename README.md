@@ -45,7 +45,7 @@ roomwrap --bind ~/work/repo ~/work/repo \
 | The system | Read and run system files: on Windows `C:\Windows` and `Program Files`, the way Windows lets every app container; on macOS `/System`, `/usr`, `/bin`, `/sbin`, `/Library`, `/Applications`, `/opt` and `/etc` | Write there |
 | Network | Internet and local network (default); `localhost` too, on Windows after the one-time setup | Everything with `--unshare-net`, `localhost` included |
 | Temp | Its own temp folder (`TEMP`/`TMP` on Windows, `TMPDIR`/`TMP`/`TEMP` on macOS), empty at start, deleted after the run | Your temp folder |
-| Processes | Start children, which stay in the sandbox | Outlive the run: on Windows the whole tree is killed when the command exits; on macOS too, unless roomwrap runs in a terminal (see Limits) |
+| Processes | Start children, which stay in the sandbox | Outlive the run: when the command exits, every process it started is killed, on Windows by its job, on macOS wherever it went |
 | Environment | What you pass, changed by `--setenv`, `--unsetenv`, `--clearenv` | |
 | Windows and clipboard | On Windows, its own window station and desktop, made for the run; on macOS, no window server or pasteboard at all | See your windows, send them messages or keystrokes, read or set your clipboard, show you a window (unless `--share-desktop`) |
 
@@ -65,7 +65,7 @@ everything under it, and a later rule on a deeper path wins there. So
 | `--bind-try`, `--dev-bind-try` | Same, skipped when SRC does not exist | Same |
 | `--ro-bind SRC DEST` | Read SRC (SRC = DEST); also read-only inside a `--bind` | Same |
 | `--ro-bind-try SRC DEST` | Same, skipped when SRC does not exist | Same |
-| `--remount-ro DEST` | Makes a writable DEST read-only; a hidden one stays hidden, and one no rule gives is refused | Same |
+| `--remount-ro DEST` | Makes what is writable at DEST read-only, as the rules before it stand on disk; deeper rules keep what they give, a hidden DEST stays hidden, and one no rule gives is refused | Same |
 | `--tmpfs DEST` | DEST becomes **inaccessible**, even inside a `--bind`. It is not replaced by an empty writable directory; use `TEMP` for scratch space | Same; use `TMPDIR` for scratch space |
 | `--unshare-net` | No network. Unlike bwrap, which gives the sandbox its own `lo`, this blocks `localhost` too | Same |
 | `--share-net` | Network (the default); undoes `--unshare-net`/`--unshare-all` | Same, without Unix sockets |
@@ -168,15 +168,22 @@ On Windows:
 - Windows ignores deny entries in the container check. So for the run, a
   `--tmpfs` path, or an `--ro-bind` path inside a `--bind`, stops inheriting
   the entries for this run's capabilities: its inherited entries are copied
-  in as its own, minus those, and inheritance is cut. When the run ends it
+  in as its own, minus those and minus every grant to an app container or a
+  capability, and inheritance is cut. A hidden path is cut even when
+  nothing lets the run in yet, so a cut above it that another run lets go
+  of can't let it in later. When the run ends it
   gets back the entries it had and inherits again. The grants Windows gives
-  every app container (`ALL APPLICATION PACKAGES`) are cut too, and a path
+  every app container (`ALL APPLICATION PACKAGES`), and those to the
+  capabilities every run holds (the null device, the network), are cut too,
+  and a path
   with no DACL at all, which anyone may open, is refused. Runs at the same
   time share the cut: the first saves the path's own entries, whole, under
   `%LOCALAPPDATA%\roomwrap\carves` before changing anything, and the last
   one to end puts them back, on the same file only and keeping entries
-  others added meanwhile. A run whose rules would let the command write in
-  `%LOCALAPPDATA%\roomwrap` hides that folder from it.
+  others added meanwhile. Windows gives roomwrap that folder for the user,
+  whatever the environment says, so every run of the user shares it. A run
+  whose rules reach `%LOCALAPPDATA%\roomwrap` hides that folder from the
+  command, and a rule inside it, or on a network path, is refused.
 - No network capability means no network. With the network on, the container
   takes one of 16 fixed names (`rw.loopback.0` to `rw.loopback.15`), held by
   a lock file of the user for the run; `--allow-loopback` exempts those names from the
@@ -217,10 +224,14 @@ On macOS:
   with the network on. No window server, no pasteboard, no Keychain.
 - Each run gets a **temp folder of its own** in `TMPDIR`, `TMP` and `TEMP`,
   deleted after the run.
-- When roomwrap's input is not a terminal, the command gets a **session of
-  its own**, so it has no terminal to type into, and its process group is
-  killed when the command exits, when roomwrap is stopped or when roomwrap's
-  parent dies.
+- When roomwrap's input is not a terminal, or with `--new-session`, the
+  command gets a **session of its own**, so it has no terminal to type
+  into, and its process group is killed when the command exits, when
+  roomwrap is stopped or when roomwrap's parent dies. When the command
+  exits, every process still running under the run's profile is killed
+  too, even one that left the group or the session.
+- The command may read only the terminal its input is on. A terminal only
+  its output or errors go to is opened again for writing only.
 - Files roomwrap's caller left open are closed for the command, so it can't
   use what it could not open itself.
 
@@ -258,10 +269,15 @@ On Windows:
   a desktop no one sees, so a GUI program needs `--share-desktop` to be used.
 - **A cut path is closed to other runs too.** While a run cuts a hidden or
   read-only path, runs with other rules lose what they inherited there,
-  until the last run holding the cut ends. Runs never gain access this way.
-- **A hide where Windows lets every app container read** (its own folders,
-  `Program Files`) needs a permission change there that you usually can't
-  make, so such a run is refused.
+  until the last run holding the cut ends.
+- **A hide needs a permission change** on the hidden path, unless nothing
+  there could let the command in: a path you can't change (Windows' own
+  folders, `Program Files`) can be hidden only where nothing of the run is
+  above it and no app container may read it.
+- **With `--new-session`, what the command writes reaches your console as
+  it is**, escape sequences included, as with bwrap and a terminal. A
+  terminal that acts on them (Windows Terminal's clipboard sequence, for
+  example) does what they say.
 - **Granting rewrites ACLs.** The first `--bind` or `--ro-bind` of a large
   tree takes a while. Paths you cannot change permissions on (for example
   under `Program Files`) cannot be granted, and filesystem roots are refused.
@@ -285,9 +301,12 @@ On macOS:
   other processes but cannot signal or inspect yours.
 - **In a terminal, without `--new-session`, the command shares it**, as with
   bwrap: it stays in the terminal's process group, so it can read the
-  terminal and type into it, and what it leaves running is not killed. With
-  `--new-session`, or input from a pipe or file, it gets a session of its
-  own and leftovers are killed. It never reaches your other terminals.
+  terminal and type into it. With `--new-session`, or input from a pipe or
+  file, it gets a session of its own. It never reaches your other
+  terminals.
+- **If roomwrap itself is killed**, what the command left running is not:
+  the sweep that kills it runs in roomwrap. bubblewrap without
+  `--unshare-pid` leaves it too.
 - **A hard link made before the run reaches a hidden file.** Seatbelt checks
   the name a file is opened by, so if a hidden file already has a second name
   in a bound folder, the command can open it there. bubblewrap's mounts work

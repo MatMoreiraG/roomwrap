@@ -72,6 +72,8 @@ pub struct Rule {
 pub struct Policy {
     pub(crate) profile: String,
     pub(crate) rules: Vec<Rule>,
+    /// `--remount-ro` paths, each with the number of rules given before it.
+    pub(crate) remounts: Vec<(usize, PathBuf)>,
     pub(crate) network: Network,
     pub(crate) desktop: Desktop,
     pub(crate) new_session: bool,
@@ -93,6 +95,7 @@ impl Policy {
         Self {
             profile: DEFAULT_PROFILE.to_string(),
             rules: Vec::new(),
+            remounts: Vec::new(),
             network: Network::Allow,
             desktop: Desktop::Private,
             new_session: false,
@@ -128,6 +131,16 @@ impl Policy {
     /// Keep the command out of `path`, even inside a bound path.
     pub fn hide(self, path: impl Into<PathBuf>) -> Self {
         self.rule(path, Access::Hidden)
+    }
+
+    /// Make what the rules so far let the command write at `path` read-only,
+    /// like bubblewrap's `--remount-ro`: a hidden or read-only path stays as
+    /// it is, deeper rules keep what they give, and a path no rule gives is
+    /// refused when the run starts. Applied to the paths as they are on
+    /// disk, so another spelling of a hidden path can't show it.
+    pub fn remount_ro(mut self, path: impl Into<PathBuf>) -> Self {
+        self.remounts.push((self.rules.len(), path.into()));
+        self
     }
 
     /// Set the network rule.
@@ -392,6 +405,50 @@ pub(crate) fn drop_covered<P: AsRef<Path>>(
         .collect()
 }
 
+/// Apply the `--remount-ro` paths to resolved rules. Each one at `path`,
+/// given after the first `at` rules, looks at the rules before it: when the
+/// last one covering `path` is writable, a read-only rule for `path` goes in
+/// there, followed by a copy of each earlier rule deeper than `path`, so
+/// those keep what they give, as bubblewrap's remount, which leaves the
+/// mounts below alone. A hidden or read-only path is left as it is.
+pub(crate) fn apply_remounts(
+    rules: Vec<(PathBuf, Access)>,
+    remounts: Vec<(usize, PathBuf)>,
+    covers: impl Fn(&Path, &Path) -> bool,
+) -> Result<Vec<(PathBuf, Access)>, crate::Error> {
+    let mut out: Vec<(PathBuf, Access)> = Vec::new();
+    let mut remounts = remounts.into_iter().peekable();
+    let count = rules.len();
+    let mut rules = rules.into_iter();
+    for index in 0..=count {
+        while let Some((_, path)) = remounts.next_if(|(at, _)| *at <= index) {
+            let covering = out.iter().rev().find(|(root, _)| covers(root, &path));
+            match covering.map(|(_, access)| *access) {
+                None => {
+                    return Err(crate::Error::InvalidPolicy(format!(
+                        "--remount-ro {}: no rule gives this path",
+                        path.display()
+                    )));
+                }
+                Some(Access::ReadWrite) => {
+                    let deeper: Vec<(PathBuf, Access)> = out
+                        .iter()
+                        .filter(|(inner, _)| *inner != path && covers(&path, inner))
+                        .cloned()
+                        .collect();
+                    out.push((path, Access::ReadOnly));
+                    out.extend(deeper);
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some(rule) = rules.next() {
+            out.push(rule);
+        }
+    }
+    Ok(out)
+}
+
 /// Capability name for one grant, derived from the profile, the kind of
 /// grant and the path key. Windows turns the name into a capability SID
 /// (`S-1-15-3-1024-...`). The same inputs always give the same capability,
@@ -439,6 +496,46 @@ mod tests {
                 ("/x/y", Access::Hidden),
             ]
         );
+    }
+
+    #[test]
+    fn a_remount_makes_only_what_is_writable_read_only() {
+        let covers = |root: &Path, path: &Path| path.starts_with(root);
+        let p = PathBuf::from;
+        let rules = vec![
+            (p("/w"), Access::ReadWrite),
+            (p("/w/secret"), Access::Hidden),
+            (p("/w/ro"), Access::ReadOnly),
+            (p("/w/deep/rw"), Access::ReadWrite),
+        ];
+        let out = apply_remounts(
+            rules.clone(),
+            vec![(4, p("/w")), (4, p("/w/secret")), (4, p("/w/ro"))],
+            covers,
+        )
+        .unwrap();
+        let out = drop_covered(out, covers);
+        assert_eq!(
+            out,
+            vec![
+                (p("/w"), Access::ReadOnly),
+                (p("/w/secret"), Access::Hidden),
+                (p("/w/ro"), Access::ReadOnly),
+                (p("/w/deep/rw"), Access::ReadWrite),
+            ]
+        );
+        // A rule after the remount still wins.
+        let out = apply_remounts(
+            vec![(p("/w"), Access::ReadWrite), (p("/w"), Access::ReadWrite)],
+            vec![(1, p("/w"))],
+            covers,
+        )
+        .unwrap();
+        assert_eq!(
+            drop_covered(out, covers),
+            vec![(p("/w"), Access::ReadWrite)]
+        );
+        assert!(apply_remounts(rules, vec![(0, p("/w"))], covers).is_err());
     }
 
     #[test]

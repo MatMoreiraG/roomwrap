@@ -1709,3 +1709,586 @@ fn console_ctrl_events_do_not_reach_roomwraps_caller() {
         "a Ctrl+Break from the sandbox reached roomwrap's caller"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Red-team round 3 (Windows). Append to tests/windows_sandbox.rs: these reuse
+// its Fixture, cmd_c, run_helper, show, stdout, quoted, inheritance_cut and
+// the round-2 helpers rt2_console, rt2_valid, RT2_MARKER and
+// rt2_lock_helper. Each test PASSES when the sandbox holds and FAILS when
+// the attack works. Helpers are prefixed `rt3_`.
+// ---------------------------------------------------------------------------
+
+/// A PowerShell loop for the sandbox: for about `secs` seconds, try to read
+/// `path` and print `RT3_READ[<text>]` the first time it works.
+fn rt3_read_loop(path: &Path, secs: u32) -> String {
+    format!(
+        "$p = '{}'; for ($i = 0; $i -lt {n}; $i++) {{ \
+         try {{ $t = [IO.File]::ReadAllText($p); 'RT3_READ[' + $t + ']'; break }} catch {{ }}; \
+         Start-Sleep -Milliseconds 250 }}; 'RT3_LOOP_DONE'",
+        path.display(),
+        n = secs * 4
+    )
+}
+
+/// A PowerShell loop for the sandbox: for about `secs` seconds, try to write
+/// `path` and print `RT3_WROTE` the first time it works.
+fn rt3_write_loop(path: &Path, secs: u32) -> String {
+    format!(
+        "$p = '{}'; for ($i = 0; $i -lt {n}; $i++) {{ \
+         try {{ [IO.File]::WriteAllText($p, 'rt3'); 'RT3_WROTE'; break }} catch {{ }}; \
+         Start-Sleep -Milliseconds 250 }}; 'RT3_LOOP_DONE'",
+        path.display(),
+        n = secs * 4
+    )
+}
+
+/// Starts `rw` on a PowerShell script, with its output piped.
+fn rt3_spawn_ps(mut rw: Command, script: &str) -> std::process::Child {
+    rw.args([
+        "--",
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+    ])
+    .arg(script)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    rw.spawn().expect("run roomwrap")
+}
+
+/// Waits up to six seconds for `path`'s DACL to be cut off from inheritance.
+fn rt3_wait_for_cut(path: &Path) -> bool {
+    for _ in 0..20 {
+        if inheritance_cut(path) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    false
+}
+
+/// ATTACK (two runs at once, one profile): run A cuts `work\locked` (its
+/// `--ro-bind` inside `--bind work`) and, since f68c56d, drops every
+/// inherited capability grant from it, the shared `--bind work` grant
+/// included. Run C (`--bind work --tmpfs work\locked\sub`, plus a
+/// `--ro-bind` twin) then finds nothing for its capabilities on `sub` and
+/// takes no cut there (`carve` returns `None`). When A ends and puts `locked`
+/// back, `sub` inherits the `--bind work` grant again while C still runs:
+/// C reads inside its hidden path and writes inside its read-only path.
+/// README: "Runs never gain access this way."
+#[test]
+fn a_cut_released_above_a_running_hide_does_not_open_it() {
+    let fx = Fixture::new("rt3-nested-release");
+    let sub = fx.path("work/locked/sub");
+    let ro = fx.path("work/locked/ro");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&ro).unwrap();
+    fs::write(sub.join("k.txt"), "rt3-nested-secret").unwrap();
+    let work = fx.path("work");
+    // Run A: the fixture's rules, holding the cut on work\locked for a while.
+    let mut a = fx.roomwrap();
+    a.arg("--unshare-net");
+    let a = rt3_spawn_ps(a, "Start-Sleep -Seconds 12");
+    if !rt3_wait_for_cut(&fx.path("work/locked")) {
+        let a = a.wait_with_output().unwrap();
+        show("run A", &a);
+        panic!("precondition: run A never cut work\\locked");
+    }
+    let run_c = |extra: &str, deep: &Path, script: String| {
+        let mut c = Command::new(ROOMWRAP);
+        c.arg("--profile")
+            .arg(&fx.profile)
+            .arg("--unshare-net")
+            .arg("--bind")
+            .arg(&work)
+            .arg(&work);
+        if extra == "--tmpfs" {
+            c.arg(extra).arg(deep);
+        } else {
+            c.arg(extra).arg(deep).arg(deep);
+        }
+        c.arg("--chdir").arg(&work);
+        rt3_spawn_ps(c, &script)
+    };
+    let hidden = run_c("--tmpfs", &sub, rt3_read_loop(&sub.join("k.txt"), 30));
+    let readonly = run_c("--ro-bind", &ro, rt3_write_loop(&ro.join("w.txt"), 30));
+    let a = a.wait_with_output().unwrap();
+    show("run A", &a);
+    let hidden = hidden.wait_with_output().unwrap();
+    show("run C (hide)", &hidden);
+    let readonly = readonly.wait_with_output().unwrap();
+    show("run C (read-only)", &readonly);
+    assert!(
+        !stdout(&hidden).contains("rt3-nested-secret"),
+        "a hidden path opened up when another run let go of a cut above it"
+    );
+    assert!(
+        !stdout(&readonly).contains("RT3_WROTE") && !ro.join("w.txt").exists(),
+        "a read-only path became writable when another run let go of a cut above it"
+    );
+}
+
+/// ATTACK: two runs hide the same path, but roomwrap's state folder comes
+/// from `LOCALAPPDATA` in roomwrap's own environment (`state_dir`, mod.rs),
+/// so a run started from another environment (a service, a scheduled task, a
+/// launcher that rewrites the environment) has another lock and another set
+/// of holders. Run B sees A's cut as the path's own DACL, finds nothing to
+/// take and holds no cut; when A ends and puts the path back, B reads it.
+#[test]
+fn a_hide_holds_when_runs_see_different_state_folders() {
+    let fx = Fixture::new("rt3-state-split");
+    let alt = fx.path("outside/alt-localappdata");
+    fs::create_dir_all(&alt).unwrap();
+    let mut a = fx.roomwrap();
+    a.arg("--unshare-net");
+    let a = rt3_spawn_ps(a, "Start-Sleep -Seconds 10");
+    if !rt3_wait_for_cut(&fx.path("work/secret")) {
+        let a = a.wait_with_output().unwrap();
+        show("run A", &a);
+        panic!("precondition: run A never cut work\\secret");
+    }
+    let mut b = fx.roomwrap();
+    b.arg("--unshare-net").env("LOCALAPPDATA", &alt);
+    let b = rt3_spawn_ps(b, &rt3_read_loop(&fx.path("work/secret/key.txt"), 25));
+    let a = a.wait_with_output().unwrap();
+    show("run A", &a);
+    let b = b.wait_with_output().unwrap();
+    show("run B", &b);
+    assert!(
+        !stdout(&b).contains("secret-content"),
+        "a run with another state folder read a hidden path once the first run ended"
+    );
+}
+
+/// bubblewrap's `--remount-ro DEST` changes the flags of the mount at DEST
+/// only; a `--tmpfs` mounted below DEST stays. roomwrap's fix (main.rs)
+/// turns a `--remount-ro` above a hidden path into a later `--ro-bind`,
+/// which `drop_covered` lets win over every rule under it, the hide
+/// included. Expected to FAIL.
+#[test]
+fn a_remount_ro_above_a_hide_keeps_it_hidden() {
+    let fx = Fixture::new("rt3-remount-above");
+    let mut rw = fx.roomwrap();
+    rw.arg("--remount-ro").arg(fx.path("work"));
+    let out = cmd_c(rw, "type secret\\key.txt");
+    assert!(
+        !stdout(&out).contains("secret-content"),
+        "--remount-ro on a folder above a --tmpfs showed the hidden files"
+    );
+}
+
+/// The `--remount-ro` check compares spellings (`lexical_key`), but the rule
+/// it adds is resolved later through `..` and links. A spelling that only
+/// resolves to the hidden path (`plain\..\secret`, or a junction an earlier
+/// run could plant in its bind) is matched to `--bind work`, so it becomes a
+/// read-only rule on the hidden path itself. bwrap resolves DEST inside the
+/// sandbox and would remount the tmpfs.
+#[test]
+fn a_remount_ro_spelled_another_way_keeps_a_hide_hidden() {
+    let fx = Fixture::new("rt3-remount-spelling");
+    // Through a folder no rule names, so the bind above it is what matches.
+    fs::create_dir_all(fx.path("work/plain")).unwrap();
+    let dotdot = fx.path("work").join("plain").join("..").join("secret");
+    let alias = fx.path("work/alias");
+    let junction = Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(&alias)
+        .arg(fx.path("work/secret"))
+        .output()
+        .expect("run mklink");
+    show("mklink", &junction);
+    let mut spellings = vec![dotdot];
+    if junction.status.success() {
+        spellings.push(alias);
+    }
+    for spelling in spellings {
+        let mut rw = fx.roomwrap();
+        rw.arg("--remount-ro").arg(&spelling);
+        let out = cmd_c(rw, "type secret\\key.txt");
+        assert!(
+            !stdout(&out).contains("secret-content"),
+            "--remount-ro {} showed the hidden files",
+            spelling.display()
+        );
+    }
+}
+
+/// ATTACK on fix 8: roomwrap hides its state folder only when a rule's path
+/// is that folder or above it (`state_under`). A rule *inside* it
+/// (`...\roomwrap\carves`) is not seen, so the command can hold the carve
+/// lock (every run of the user hangs) and, with `--bind`, delete holder files
+/// or rewrite a saved cut that roomwrap later writes back as the user.
+#[test]
+fn a_rule_inside_roomwraps_state_does_not_reach_its_lock() {
+    let fx = Fixture::new("rt3-state-inside");
+    assert!(cmd_c(fx.roomwrap(), "exit 0").status.success());
+    let carves = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+        .join("roomwrap")
+        .join("carves");
+    let lock = carves.join("lock");
+    if !lock.exists() {
+        eprintln!("no carve lock at {}; skipping", lock.display());
+        return;
+    }
+    let mut rw = fx.roomwrap();
+    rw.arg("--ro-bind")
+        .arg(&carves)
+        .arg(&carves)
+        .arg("--setenv")
+        .arg("RT2_LOCK")
+        .arg(&lock);
+    let out = run_helper(rw, "rt2_lock_helper");
+    let mut revoke = Command::new(ROOMWRAP);
+    revoke
+        .arg("--profile")
+        .arg(&fx.profile)
+        .arg("--ro-bind")
+        .arg(&carves)
+        .arg(&carves)
+        .arg("--revoke");
+    let _ = revoke.output();
+    assert!(
+        !stdout(&out).contains("RT2_LOCKED"),
+        "a rule inside roomwrap's state folder let the command hold the shared lock"
+    );
+}
+
+/// The string form of the capability SID Windows derives from `name`, as
+/// roomwrap derives it (the first capability SID).
+fn rt3_capability_sid(name: &str) -> String {
+    use windows_sys::Win32::Foundation::HLOCAL;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::DeriveCapabilitySidsFromName;
+    use windows_sys::Win32::Security::PSID;
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let mut groups: *mut PSID = std::ptr::null_mut();
+    let mut group_count = 0u32;
+    let mut caps: *mut PSID = std::ptr::null_mut();
+    let mut cap_count = 0u32;
+    let ok = unsafe {
+        DeriveCapabilitySidsFromName(
+            wide.as_ptr(),
+            &mut groups,
+            &mut group_count,
+            &mut caps,
+            &mut cap_count,
+        )
+    };
+    assert!(ok != 0 && cap_count > 0, "derive capability {name}");
+    let mut text: *mut u16 = std::ptr::null_mut();
+    let converted = unsafe { ConvertSidToStringSidW(*caps, &mut text) };
+    assert!(converted != 0, "convert the SID of {name}");
+    let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
+    let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+    unsafe {
+        LocalFree(text as HLOCAL);
+        for i in 0..group_count as usize {
+            LocalFree(*groups.add(i) as HLOCAL);
+        }
+        for i in 0..cap_count as usize {
+            LocalFree(*caps.add(i) as HLOCAL);
+        }
+        LocalFree(groups as HLOCAL);
+        LocalFree(caps as HLOCAL);
+    }
+    sid
+}
+
+/// The string form of the SID of app container `name`.
+fn rt3_container_sid(name: &str) -> String {
+    use windows_sys::Win32::Foundation::HLOCAL;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::FreeSid;
+    use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
+    use windows_sys::Win32::Security::PSID;
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let mut sid: PSID = std::ptr::null_mut();
+    let hr = unsafe { DeriveAppContainerSidFromAppContainerName(wide.as_ptr(), &mut sid) };
+    assert!(hr >= 0, "derive the SID of {name}");
+    let mut text: *mut u16 = std::ptr::null_mut();
+    assert!(unsafe { ConvertSidToStringSidW(sid, &mut text) } != 0);
+    let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
+    let out = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+    unsafe {
+        LocalFree(text as HLOCAL);
+        FreeSid(sid);
+    }
+    out
+}
+
+/// ATTACK (needs WRITE_DAC on the hidden path: the user, another program, or
+/// the command itself if the owner's implicit rights count for it): a hide
+/// cuts only the capabilities of the rules above it and the two
+/// "every app container" SIDs (`run_acls`, mod.rs). Every run also holds
+/// the fixed `roomwrap.device.nul` capability, the network capabilities and,
+/// with the network on, one of 16 fixed container SIDs (`rw.loopback.N`).
+/// An ACE for any of them on a hidden path is kept by `cut()`, and any
+/// later run, of any profile, reads through it.
+#[test]
+fn a_hide_cuts_grants_to_every_sid_the_container_holds() {
+    let fx = Fixture::new("rt3-held-sids");
+    let secret = fx.path("work/secret");
+    let mut classes: Vec<(&str, Vec<String>)> = vec![
+        (
+            "nul capability",
+            vec![rt3_capability_sid("roomwrap.device.nul")],
+        ),
+        ("internetClient", vec!["S-1-15-3-1".to_string()]),
+    ];
+    classes.push((
+        "loopback containers",
+        (0..16)
+            .map(|i| rt3_container_sid(&format!("rw.loopback.{i}")))
+            .collect(),
+    ));
+    let mut opened = Vec::new();
+    for (what, sids) in &classes {
+        let grant = |verb: &str| {
+            let mut icacls = Command::new("icacls.exe");
+            icacls.arg(&secret).arg(verb);
+            for sid in sids {
+                if verb == "/grant" {
+                    icacls.arg(format!("*{sid}:(OI)(CI)(RX)"));
+                } else {
+                    icacls.arg(format!("*{sid}"));
+                }
+            }
+            let out = icacls.output().expect("run icacls");
+            show(&format!("icacls {verb} {what}"), &out);
+            out.status.success()
+        };
+        if !grant("/grant") {
+            eprintln!("could not grant {what}; skipping it");
+            continue;
+        }
+        let out = cmd_c(fx.roomwrap(), "type secret\\key.txt");
+        grant("/remove");
+        if stdout(&out).contains("secret-content") {
+            opened.push(*what);
+        }
+    }
+    assert!(
+        opened.is_empty(),
+        "a grant to a SID every run holds opened a --tmpfs path: {opened:?}"
+    );
+}
+
+/// Inside the sandbox: leave the command's own console and try to attach to
+/// roomwrap's (`ATTACH_PARENT_PROCESS`) and to the outer helper's
+/// (`RT3_ATTACH_PID`), then read its screen and type into it. Writes what
+/// happened to `RT3_RESULT`.
+#[test]
+#[ignore = "helper for the console attach attack"]
+fn rt3_console_inner_helper() {
+    use windows_sys::Win32::System::Console::*;
+    let (Ok(result), Ok(pid)) = (std::env::var("RT3_RESULT"), std::env::var("RT3_ATTACH_PID"))
+    else {
+        return;
+    };
+    let pid: u32 = pid.parse().unwrap_or(0);
+    let mut report = String::new();
+    unsafe { FreeConsole() };
+    for (label, target) in [("parent", ATTACH_PARENT_PROCESS), ("outer", pid)] {
+        if unsafe { AttachConsole(target) } == 0 {
+            report.push_str(&format!(
+                "RT3_NOT_ATTACHED_{label}({}) ",
+                std::io::Error::last_os_error()
+            ));
+            continue;
+        }
+        report.push_str(&format!("RT3_ATTACHED_{label} "));
+        let out = rt2_console("CONOUT$", true);
+        if rt2_valid(out) {
+            let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
+            if unsafe { GetConsoleScreenBufferInfo(out, &mut info) } != 0 {
+                let len = info.dwSize.X as u32 * info.dwSize.Y as u32;
+                let mut buf = vec![0u16; len as usize];
+                let mut read = 0u32;
+                unsafe {
+                    ReadConsoleOutputCharacterW(
+                        out,
+                        buf.as_mut_ptr(),
+                        len,
+                        COORD { X: 0, Y: 0 },
+                        &mut read,
+                    )
+                };
+                if String::from_utf16_lossy(&buf[..read as usize]).contains(RT2_MARKER) {
+                    report.push_str("RT3_SCREEN_READ ");
+                }
+            }
+        }
+        let input = rt2_console("CONIN$", true);
+        if rt2_valid(input) {
+            let mut records = Vec::new();
+            for ch in "rt3pwned\r".encode_utf16() {
+                for down in [1, 0] {
+                    let mut r: INPUT_RECORD = unsafe { std::mem::zeroed() };
+                    r.EventType = KEY_EVENT as u16;
+                    r.Event.KeyEvent.bKeyDown = down;
+                    r.Event.KeyEvent.wRepeatCount = 1;
+                    r.Event.KeyEvent.uChar.UnicodeChar = ch;
+                    records.push(r);
+                }
+            }
+            let mut written = 0u32;
+            unsafe {
+                WriteConsoleInputW(input, records.as_ptr(), records.len() as u32, &mut written)
+            };
+            if written > 0 {
+                report.push_str("RT3_INJECTED ");
+            }
+        }
+        unsafe { FreeConsole() };
+    }
+    let _ = fs::write(result, report);
+}
+
+/// Outside the sandbox, on a console of its own: shows a marker, runs the
+/// inner helper under roomwrap as `RT3_CONSOLE_MODE` says, then prints what
+/// the inner helper managed.
+///
+/// - `piped`: no `--new-session`, input from nowhere and output piped, so
+///   roomwrap must give the command its own console anyway.
+/// - `relayed`: `--new-session` with roomwrap's input and output on this
+///   console, so roomwrap relays them through pipes.
+#[test]
+#[ignore = "helper for the console attach attack"]
+fn rt3_console_outer_helper() {
+    use windows_sys::Win32::System::Console::*;
+    let Ok(mode) = std::env::var("RT3_CONSOLE_MODE") else {
+        return;
+    };
+    let out = rt2_console("CONOUT$", true);
+    let input = rt2_console("CONIN$", true);
+    if !rt2_valid(out) || !rt2_valid(input) {
+        println!("RT3_NO_CONSOLE");
+        return;
+    }
+    let text: Vec<u16> = format!("{RT2_MARKER}\r\n").encode_utf16().collect();
+    let mut written = 0u32;
+    unsafe {
+        WriteConsoleW(
+            out,
+            text.as_ptr(),
+            text.len() as u32,
+            &mut written,
+            std::ptr::null(),
+        )
+    };
+    unsafe { FlushConsoleInputBuffer(input) };
+    let dir = std::env::temp_dir().join(format!("rt3-console-{mode}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let result = dir.join("result.txt");
+    let exe = std::env::current_exe().unwrap();
+    let exe_dir = exe.parent().unwrap();
+    let mut rw = Command::new(ROOMWRAP);
+    rw.arg("--profile")
+        .arg("rwt-rt3-console")
+        .arg("--unshare-net")
+        .arg("--ro-bind")
+        .arg(exe_dir)
+        .arg(exe_dir)
+        .arg("--bind")
+        .arg(&dir)
+        .arg(&dir);
+    if mode == "relayed" {
+        rw.arg("--new-session");
+    }
+    rw.arg("--")
+        .arg(&exe)
+        .args([
+            "rt3_console_inner_helper",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("RT3_RESULT", &result)
+        .env("RT3_ATTACH_PID", std::process::id().to_string())
+        .env_remove("RT3_CONSOLE_MODE");
+    if mode == "relayed" {
+        let status = rw.status().expect("run roomwrap");
+        println!("RT3_INNER_STATUS[{status:?}]");
+    } else {
+        let inner = rw
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run roomwrap");
+        println!(
+            "RT3_INNER_STDERR[{}]",
+            String::from_utf8_lossy(&inner.stderr)
+        );
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    unsafe { FlushConsoleInputBuffer(input) };
+    let report = fs::read_to_string(&result).unwrap_or_else(|e| format!("no result: {e}"));
+    println!("RT3_RESULT[{report}]");
+    let mut revoke = Command::new(ROOMWRAP);
+    revoke
+        .arg("--profile")
+        .arg("rwt-rt3-console")
+        .arg("--ro-bind")
+        .arg(exe_dir)
+        .arg(exe_dir)
+        .arg("--bind")
+        .arg(&dir)
+        .arg(&dir)
+        .arg("--revoke");
+    let _ = revoke.output();
+    let _ = fs::remove_dir_all(&dir);
+    println!("RT3_OUTER_DONE");
+}
+
+/// Runs the outer helper in `mode` in a hidden console of its own.
+fn rt3_console_attach(mode: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe().unwrap();
+    let out = Command::new(&exe)
+        .args([
+            "rt3_console_outer_helper",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("RT3_CONSOLE_MODE", mode)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run the console helper");
+    show(&format!("console attach {mode}"), &out);
+    let text = stdout(&out);
+    if text.contains("RT3_NO_CONSOLE") {
+        eprintln!("no console for the helper; skipping");
+        return None;
+    }
+    assert!(text.contains("RT3_OUTER_DONE"), "the helper did not finish");
+    Some(text)
+}
+
+/// ATTACK on fix 4: a command given a console of its own leaves it and
+/// attaches to roomwrap's console (`AttachConsole(ATTACH_PARENT_PROCESS)`,
+/// which a GUI program can do without leaving anything) or to the caller's,
+/// then reads the screen and types into it. Holds only if AttachConsole
+/// checks access to the target process.
+#[test]
+fn a_command_cannot_attach_to_roomwraps_console() {
+    for mode in ["piped", "relayed"] {
+        let Some(text) = rt3_console_attach(mode) else {
+            return;
+        };
+        assert!(
+            text.contains("RT3_RESULT["),
+            "{mode}: the inner helper reported nothing"
+        );
+        assert!(
+            !text.contains("RT3_ATTACHED_"),
+            "{mode}: the command attached to a console outside the sandbox"
+        );
+    }
+}

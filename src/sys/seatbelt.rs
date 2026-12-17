@@ -112,6 +112,27 @@ const SHARED_DESKTOP: &str = r#"
 (allow mach-lookup)
 "#;
 
+/// Two paths only this run's profile tells apart: it allows one and denies
+/// the other, after every other rule. Any other profile, or no sandbox,
+/// treats them the same, since nothing else knows their names. So a process
+/// is this run's when it is sandboxed and Seatbelt answers yes for one and
+/// no for the other.
+#[derive(Debug)]
+pub(crate) struct RunMark {
+    pub(crate) yes: PathBuf,
+    pub(crate) no: PathBuf,
+}
+
+impl RunMark {
+    pub(crate) fn new(unique: &str) -> Self {
+        let base = format!("/private/var/empty/roomwrap-run-{unique}");
+        Self {
+            yes: PathBuf::from(format!("{base}-yes")),
+            no: PathBuf::from(format!("{base}-no")),
+        }
+    }
+}
+
 /// A profile and the parameters it reads its paths from.
 #[derive(Debug)]
 pub(crate) struct Profile {
@@ -169,7 +190,8 @@ pub(crate) fn profile(
     locked: &[PathBuf],
     network: Network,
     desktop: Desktop,
-    ttys: &[PathBuf],
+    ttys: &[(PathBuf, bool)],
+    mark: &RunMark,
 ) -> Profile {
     let mut text = String::from(BASE);
     let mut params: Vec<(String, String)> = Vec::new();
@@ -180,16 +202,22 @@ pub(crate) fn profile(
     };
 
     // Only the terminals roomwrap's own input and output are on, never the
-    // user's other terminals, whose keys the command could read.
-    if !ttys.is_empty() {
+    // user's other terminals, whose keys the command could read; and only
+    // the input's one may be read.
+    for readable in [true, false] {
         let literals: Vec<String> = ttys
             .iter()
-            .map(|tty| format!("(literal {})", param("TTY", tty)))
+            .filter(|(_, r)| *r == readable)
+            .map(|(tty, _)| format!("(literal {})", param("TTY", tty)))
             .collect();
-        text.push_str(&format!(
-            "(allow file-read* file-write* file-ioctl {})\n",
-            literals.join(" ")
-        ));
+        if !literals.is_empty() {
+            let ops = if readable {
+                "file-read* file-write* file-ioctl"
+            } else {
+                "file-read-metadata file-write-data file-ioctl"
+            };
+            text.push_str(&format!("(allow {ops} {})\n", literals.join(" ")));
+        }
     }
 
     for (path, access) in rules {
@@ -298,6 +326,13 @@ pub(crate) fn profile(
     if desktop == Desktop::Shared {
         text.push_str(SHARED_DESKTOP);
     }
+    // Last of all, so no rule changes them: the marks that tell this run's
+    // processes from every other process (see `RunMark`).
+    let yes = param("MARK", &mark.yes);
+    let no = param("MARK", &mark.no);
+    text.push_str(&format!(
+        "(allow file-read-xattr (literal {yes}))\n(deny file-read-xattr (literal {no}))\n"
+    ));
     Profile { text, params }
 }
 
@@ -330,6 +365,7 @@ mod tests {
             Network::Deny,
             Desktop::Private,
             &[],
+            &RunMark::new("test"),
         );
         let rw = p
             .text
@@ -360,8 +396,35 @@ mod tests {
             .iter()
             .position(|l| l.starts_with("(deny file-read*") && l.contains(&hidden))
             .unwrap();
-        let last_allow = lines.iter().rposition(|l| l.starts_with("(allow")).unwrap();
+        // The run's marks come after it, and name no path of the user's.
+        let last_allow = lines
+            .iter()
+            .rposition(|l| l.starts_with("(allow") && !l.contains("MARK_"))
+            .unwrap();
         assert!(deny > last_allow, "{}", p.text);
+    }
+
+    #[test]
+    fn the_run_mark_comes_last() {
+        let mark = RunMark::new("abc");
+        let p = profile(
+            &rules(&[("/private/var", Access::ReadWrite)]),
+            &[],
+            Network::Deny,
+            Desktop::Shared,
+            &[],
+            &mark,
+        );
+        let lines: Vec<&str> = p.text.lines().collect();
+        let n = lines.len();
+        assert!(lines[n - 2].starts_with("(allow file-read-xattr (literal (param \"MARK_"));
+        assert!(lines[n - 1].starts_with("(deny file-read-xattr (literal (param \"MARK_"));
+        let value = |line: &str| {
+            let name = line.split('"').nth(1).unwrap();
+            p.params.iter().find(|(k, _)| k == name).unwrap().1.clone()
+        };
+        assert_eq!(value(lines[n - 2]), mark.yes.to_str().unwrap());
+        assert_eq!(value(lines[n - 1]), mark.no.to_str().unwrap());
     }
 
     #[test]
@@ -383,8 +446,15 @@ mod tests {
         for path in ["/r", "/", "/w/c/ro.txt", "/w/a/b/secret"] {
             assert!(!names.contains(&path), "{path} in {names:?}");
         }
-        let p = profile(&r, &locks, Network::Deny, Desktop::Private, &[]);
-        let last = p.text.lines().last().unwrap();
+        let p = profile(
+            &r,
+            &locks,
+            Network::Deny,
+            Desktop::Private,
+            &[],
+            &RunMark::new("test"),
+        );
+        let last = p.text.lines().rfind(|l| !l.contains("MARK_")).unwrap();
         assert!(last.starts_with("(deny file-write* (literal"), "{last}");
     }
 
@@ -400,6 +470,7 @@ mod tests {
             Network::Deny,
             Desktop::Private,
             &[],
+            &RunMark::new("test"),
         );
         let deny = p
             .text
@@ -433,6 +504,7 @@ mod tests {
             Network::Deny,
             Desktop::Private,
             &[],
+            &RunMark::new("test"),
         );
         assert!(!p.text.contains("(allow default)"), "{}", p.text);
         assert!(p.params.iter().any(|(_, v)| v == odd));
@@ -446,6 +518,7 @@ mod tests {
             Network::Deny,
             Desktop::Private,
             &[],
+            &RunMark::new("test"),
         );
         let above: Vec<&str> = p
             .params
@@ -458,10 +531,24 @@ mod tests {
 
     #[test]
     fn network_and_desktop_are_off_unless_allowed() {
-        let off = profile(&[], &[], Network::Deny, Desktop::Private, &[]);
+        let off = profile(
+            &[],
+            &[],
+            Network::Deny,
+            Desktop::Private,
+            &[],
+            &RunMark::new("test"),
+        );
         assert!(!off.text.contains("network-outbound"));
         assert!(!off.text.contains("(allow mach-lookup)\n"));
-        let on = profile(&[], &[], Network::Allow, Desktop::Shared, &[]);
+        let on = profile(
+            &[],
+            &[],
+            Network::Allow,
+            Desktop::Shared,
+            &[],
+            &RunMark::new("test"),
+        );
         assert!(on.text.contains("(allow network-outbound (remote ip))"));
         assert!(on.text.contains("(allow mach-lookup)\n"));
     }

@@ -19,6 +19,8 @@ use windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Foundation::SetHandleInformation;
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::Storage::FileSystem::FILE_TYPE_CHAR;
+use windows_sys::Win32::Storage::FileSystem::GetFileType;
 use windows_sys::Win32::System::Console::CTRL_BREAK_EVENT;
 use windows_sys::Win32::System::Console::CTRL_C_EVENT;
 use windows_sys::Win32::System::Console::GetConsoleMode;
@@ -27,6 +29,7 @@ use windows_sys::Win32::System::Console::STD_ERROR_HANDLE;
 use windows_sys::Win32::System::Console::STD_INPUT_HANDLE;
 use windows_sys::Win32::System::Console::STD_OUTPUT_HANDLE;
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::JobObjects::CreateJobObjectW;
 use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
 use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -208,6 +211,15 @@ fn is_console(handle: HANDLE) -> bool {
     !handle.is_null() && unsafe { GetConsoleMode(handle, &mut mode) } != 0
 }
 
+/// A console handle, or one that may be: a console output handle opened for
+/// writing only fails `GetConsoleMode`, but is a character device too.
+fn may_be_console(handle: HANDLE) -> bool {
+    is_console(handle)
+        || (!handle.is_null()
+            && handle != INVALID_HANDLE_VALUE
+            && unsafe { GetFileType(handle) } == FILE_TYPE_CHAR)
+}
+
 /// Pipes standing in for console handles, and the threads that copy
 /// between them and roomwrap's own standard handles.
 #[derive(Default)]
@@ -215,12 +227,15 @@ struct Relays {
     /// The command's ends, closed in roomwrap once the command has them.
     child_ends: Vec<OwnedHandle>,
     output: Vec<std::thread::JoinHandle<()>>,
+    input: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Relays {
-    /// A pipe for standard handle `which` (0 input, 1 output, 2 error);
-    /// returns the command's end.
-    fn add(&mut self, which: usize) -> std::io::Result<HANDLE> {
+    /// A pipe standing in for `handle`, roomwrap's standard handle `which`
+    /// (0 input, 1 output, 2 error); returns the command's end. Bytes pass
+    /// as they are, with no change of encoding, as if the command had the
+    /// handle itself.
+    fn add(&mut self, which: usize, handle: HANDLE) -> std::io::Result<HANDLE> {
         use std::io::Read;
         use std::io::Write;
         use std::os::windows::io::FromRawHandle;
@@ -239,26 +254,29 @@ impl Relays {
             unsafe { CloseHandle(ours) };
             return Err(std::io::Error::last_os_error());
         }
-        let mut pipe = unsafe { std::fs::File::from_raw_handle(ours as _) };
-        let copy = move |from: &mut dyn Read, to: &mut dyn Write| {
+        let pipe = unsafe { std::fs::File::from_raw_handle(ours as _) };
+        // roomwrap's own handle, borrowed: never closed here.
+        let std =
+            std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle as _) });
+        let copy = |mut from: &std::fs::File, mut to: &std::fs::File| {
             let mut buf = [0u8; 8192];
             while let Ok(n) = from.read(&mut buf) {
-                if n == 0 || to.write_all(&buf[..n]).and_then(|()| to.flush()).is_err() {
+                if n == 0 || to.write_all(&buf[..n]).is_err() {
                     break;
                 }
             }
         };
-        match which {
-            // Not waited for: it ends at the next line typed after the run.
-            0 => {
-                std::thread::spawn(move || copy(&mut std::io::stdin(), &mut pipe));
+        let thread = std::thread::spawn(move || {
+            if which == 0 {
+                copy(&std, &pipe);
+            } else {
+                copy(&pipe, &std);
             }
-            1 => self.output.push(std::thread::spawn(move || {
-                copy(&mut pipe, &mut std::io::stdout())
-            })),
-            _ => self.output.push(std::thread::spawn(move || {
-                copy(&mut pipe, &mut std::io::stderr())
-            })),
+        });
+        if which == 0 {
+            self.input = Some(thread);
+        } else {
+            self.output.push(thread);
         }
         Ok(theirs)
     }
@@ -269,10 +287,24 @@ impl Relays {
         self.child_ends.clear();
     }
 
-    /// Wait for what the command wrote to be passed on.
+    /// Wait for what the command wrote to be passed on, and stop reading
+    /// roomwrap's input, so nothing typed after the run is taken.
     fn finish(self) {
         for thread in self.output {
             let _ = thread.join();
+        }
+        if let Some(input) = self.input {
+            use std::os::windows::io::AsRawHandle;
+            for _ in 0..100 {
+                if input.is_finished() {
+                    let _ = input.join();
+                    return;
+                }
+                unsafe { CancelSynchronousIo(input.as_raw_handle() as HANDLE) };
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // Still waiting on a read that can't be cancelled: left behind,
+            // it ends with roomwrap.
         }
     }
 }
@@ -360,10 +392,10 @@ pub(crate) unsafe fn run_in_container(
     let own_console = new_session || !consoles.iter().any(|c| *c);
     let mut relays = Relays::default();
     if new_session {
-        for (i, console) in consoles.iter().enumerate() {
-            if *console {
-                std_handles[i] = relays
-                    .add(i)
+        for (i, handle) in std_handles.iter_mut().enumerate() {
+            if may_be_console(*handle) {
+                *handle = relays
+                    .add(i, *handle)
                     .map_err(|e| Error::Setup(format!("relay: {e}")))?;
             }
         }
