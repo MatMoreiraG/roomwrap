@@ -21,14 +21,17 @@
 //! also gets a fresh container, so TEMP and TMP, which Windows points at the
 //! container's own folder, are private to the run.
 //!
-//! The network is cut off by leaving out the network capabilities, and the
-//! command starts on a window station and desktop of the run's own (see
-//! `desktop`) unless the policy shares the user's.
+//! The network is cut off by leaving out the network capabilities. With the
+//! network on, the container takes one of a fixed set of names, which an
+//! administrator can exempt from Windows' loopback block once (see
+//! `loopback`). The command starts on a window station and desktop of the
+//! run's own (see `desktop`) unless the policy shares the user's.
 
 mod acl;
 mod appcontainer;
 mod carve;
 mod desktop;
+mod loopback;
 mod proc_thread_attr;
 mod spawn;
 mod winutil;
@@ -187,6 +190,8 @@ struct Container {
     name: String,
     run_id: String,
     sid: Sid,
+    /// The loopback name the container uses, held until it is deleted.
+    _slot: Option<loopback::Slot>,
 }
 
 impl Container {
@@ -198,18 +203,46 @@ impl Container {
         let seed = format!("{}-{nanos}", std::process::id());
         let digest = sha2::Sha256::digest(seed.as_bytes());
         let run_id: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
-        let name = policy.container_name(&run_id);
+        // With the network on, use a name `allow_loopback` may have exempted.
+        let slot = match policy.network {
+            Network::Allow => loopback::take_slot(),
+            Network::Deny => None,
+        };
+        let name = match &slot {
+            Some(slot) => {
+                // A profile left by a run that was killed: start clean.
+                appcontainer::delete_container(&slot.name)?;
+                slot.name.clone()
+            }
+            None => policy.container_name(&run_id),
+        };
         let sid = Sid::container(&name)?;
-        Ok(Self { name, run_id, sid })
+        Ok(Self {
+            name,
+            run_id,
+            sid,
+            _slot: slot,
+        })
     }
 }
 
 impl Drop for Container {
     fn drop(&mut self) {
+        // The slot, if any, is released after this, once the profile is gone.
         if let Err(e) = appcontainer::delete_container(&self.name) {
             eprintln!("roomwrap: warning: {e}");
         }
     }
+}
+
+/// Let runs with the network on reach `localhost`. Needs an administrator.
+pub(crate) fn allow_loopback() -> Result<(), Error> {
+    loopback::set_exemption(true)
+}
+
+/// Undo [`allow_loopback`]. Needs an administrator.
+pub(crate) fn disallow_loopback() -> Result<(), Error> {
+    loopback::set_exemption(false)
 }
 
 fn system_root() -> PathBuf {

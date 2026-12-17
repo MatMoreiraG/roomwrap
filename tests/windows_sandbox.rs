@@ -430,6 +430,92 @@ fn network_is_on_by_default() {
     assert!(stdout(&out).contains("HTTP/"));
 }
 
+/// Puts the loopback exemption back the way CI found it (off), even when the
+/// test fails halfway.
+struct LoopbackOff;
+
+impl Drop for LoopbackOff {
+    fn drop(&mut self) {
+        let _ = Command::new(ROOMWRAP).arg("--disallow-loopback").output();
+    }
+}
+
+fn curl_local(mut roomwrap: Command, port: u16) -> Output {
+    roomwrap.args(["--", "curl.exe", "-sS", "--max-time", "5"]);
+    roomwrap.arg(format!("http://127.0.0.1:{port}/"));
+    let out = roomwrap.output().expect("run roomwrap");
+    show("curl localhost", &out);
+    out
+}
+
+/// One test for every step, because the exemption is machine-wide and other
+/// tests running at the same time must not see it change under them; only
+/// this test talks to localhost.
+#[test]
+fn reaches_localhost_once_an_administrator_allows_it() {
+    let off = Command::new(ROOMWRAP)
+        .arg("--disallow-loopback")
+        .output()
+        .expect("run roomwrap");
+    show("--disallow-loopback", &off);
+    if !off.status.success() {
+        // Not elevated: CI runs elevated, so only a local run gets here.
+        assert!(String::from_utf8_lossy(&off.stderr).contains("administrator"));
+        eprintln!("skipping: not running as an administrator");
+        return;
+    }
+    let _guard = LoopbackOff;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        use std::io::Write;
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let body = "roomwrap-loopback-ok";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+
+    let fx = Fixture::new("loopback");
+    let blocked = curl_local(fx.roomwrap(), port);
+    assert!(
+        !blocked.status.success(),
+        "reached localhost before --allow-loopback"
+    );
+
+    let allow = Command::new(ROOMWRAP)
+        .arg("--allow-loopback")
+        .output()
+        .expect("run roomwrap");
+    show("--allow-loopback", &allow);
+    assert!(allow.status.success());
+
+    // The firewall picks the change up on its own schedule; give it a moment.
+    let mut reached = false;
+    for _ in 0..10 {
+        let out = curl_local(fx.roomwrap(), port);
+        if out.status.success() && stdout(&out).contains("roomwrap-loopback-ok") {
+            reached = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    assert!(reached, "could not reach localhost after --allow-loopback");
+
+    let mut no_net = fx.roomwrap();
+    no_net.arg("--unshare-net");
+    let out = curl_local(no_net, port);
+    assert!(!out.status.success(), "--unshare-net reached localhost");
+}
+
 #[test]
 fn can_write_to_nul() {
     let fx = Fixture::new("nul");
@@ -445,31 +531,68 @@ fn passes_the_exit_code_through() {
     assert_eq!(out.status.code(), Some(7));
 }
 
+/// Runs with the network on may reuse a container name (see `loopback`), so
+/// the check is that TEMP starts empty and is gone after the run, not that
+/// its path differs. Runs at the same time get different names.
 #[test]
 fn gives_each_run_its_own_temp_dir() {
     let fx = Fixture::new("temp");
-    let script = "echo tmp> \"%TEMP%\\probe.txt\" && type \"%TEMP%\\probe.txt\" && echo [%TEMP%]";
-    let first = cmd_c(fx.roomwrap(), script);
-    let second = cmd_c(fx.roomwrap(), script);
+    let write = "echo tmp> \"%TEMP%\\probe.txt\" && type \"%TEMP%\\probe.txt\" && echo [%TEMP%]";
+    let check =
+        "(if exist \"%TEMP%\\probe.txt\" (echo leftover) else (echo clean)) && echo [%TEMP%]";
     let temp_of = |out: &Output| {
         assert!(out.status.success());
         let text = stdout(out);
-        assert!(text.contains("tmp"));
         let start = text.find('[').unwrap() + 1;
         let end = text.find(']').unwrap();
         PathBuf::from(&text[start..end])
     };
-    let (a, b) = (temp_of(&first), temp_of(&second));
-    assert_ne!(a, b, "two runs shared a temp dir");
-    assert!(
-        a.to_string_lossy().contains("rw.rwt-temp."),
-        "{}",
-        a.display()
+    for net in [false, true] {
+        let with = |script: &str| {
+            let mut rw = fx.roomwrap();
+            if !net {
+                rw.arg("--unshare-net");
+            }
+            cmd_c(rw, script)
+        };
+        let first = with(write);
+        assert!(stdout(&first).contains("tmp"));
+        let a = temp_of(&first);
+        assert!(
+            a.to_string_lossy().contains("\\Packages\\rw."),
+            "{}",
+            a.display()
+        );
+        assert!(
+            !a.exists(),
+            "the temp dir outlived its run: {}",
+            a.display()
+        );
+        let second = with(check);
+        assert!(
+            stdout(&second).contains("clean"),
+            "a run saw the last run's temp file"
+        );
+    }
+
+    // Two runs at once never share one.
+    let script = "Write-Output \"[$env:TEMP]\"; Start-Sleep -Seconds 3";
+    let spawn = || {
+        let mut rw = fx.roomwrap();
+        rw.args(["--", "powershell.exe", "-NoProfile", "-Command", script]);
+        rw.stdout(std::process::Stdio::piped()).spawn().unwrap()
+    };
+    let (one, two) = (spawn(), spawn());
+    let (one, two) = (
+        one.wait_with_output().unwrap(),
+        two.wait_with_output().unwrap(),
     );
-    assert!(
-        !a.exists(),
-        "the temp dir outlived its run: {}",
-        a.display()
+    show("first at once", &one);
+    show("second at once", &two);
+    assert_ne!(
+        temp_of(&one),
+        temp_of(&two),
+        "two runs at once shared a temp dir"
     );
 }
 

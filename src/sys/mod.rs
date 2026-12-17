@@ -5,6 +5,10 @@
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+pub(crate) use windows::allow_loopback;
+#[cfg(windows)]
+pub(crate) use windows::disallow_loopback;
+#[cfg(windows)]
 pub(crate) use windows::revoke;
 #[cfg(windows)]
 pub(crate) use windows::run;
@@ -26,7 +30,19 @@ mod unsupported {
     pub(crate) fn revoke(_policy: &Policy) -> Result<(), Error> {
         Err(Error::Unsupported(MESSAGE.to_string()))
     }
+
+    pub(crate) fn allow_loopback() -> Result<(), Error> {
+        Err(Error::Unsupported(MESSAGE.to_string()))
+    }
+
+    pub(crate) fn disallow_loopback() -> Result<(), Error> {
+        Err(Error::Unsupported(MESSAGE.to_string()))
+    }
 }
+#[cfg(not(windows))]
+pub(crate) use unsupported::allow_loopback;
+#[cfg(not(windows))]
+pub(crate) use unsupported::disallow_loopback;
 #[cfg(not(windows))]
 pub(crate) use unsupported::revoke;
 #[cfg(not(windows))]
