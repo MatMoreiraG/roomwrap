@@ -104,27 +104,77 @@ const SANDBOX_FILTER_PATH: libc::c_int = 1;
 const SANDBOX_CHECK_NO_REPORT: libc::c_int = 0x4000_0000;
 
 /// Whether `pid` runs under this run's profile (see `seatbelt::RunMark`).
-fn in_run(pid: libc::pid_t, yes: &CString, no: &CString) -> bool {
+fn in_run(pid: libc::pid_t, mark: &[(CString, bool)]) -> bool {
     let op = c"file-read-xattr".as_ptr();
     let filter = SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT;
     // SAFETY: plain queries, with valid C strings.
     unsafe {
         sandbox_check(pid, std::ptr::null(), SANDBOX_FILTER_NONE) > 0
-            && sandbox_check(pid, op, filter, yes.as_ptr()) == 0
-            && sandbox_check(pid, op, filter, no.as_ptr()) == 1
+            && mark.iter().all(|(file, yes)| {
+                sandbox_check(pid, op, filter, file.as_ptr()) == i32::from(!*yes)
+            })
     }
+}
+
+/// The files of this run's mark: regular files of /usr/bin, on the sealed
+/// system volume, where nothing can remove or rename them. A random
+/// pattern over 64 of them sets this run apart from every other run.
+fn run_mark() -> Result<seatbelt::RunMark, Error> {
+    let dir = Path::new("/usr/bin");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| Error::Setup(format!("{}: {e}", dir.display())))?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            let name = entry.file_name();
+            let plain = name.to_str().is_some_and(|n| {
+                n.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+            });
+            plain && entry.file_type().is_ok_and(|t| t.is_file())
+        })
+        .map(|entry| entry.path())
+        .collect();
+    files.sort();
+    files.truncate(64);
+    if files.len() < 32 {
+        return Err(Error::Setup(format!(
+            "{} holds too few files to mark the run's processes",
+            dir.display()
+        )));
+    }
+    // SAFETY: arc4random has no preconditions.
+    let pattern = unsafe { u64::from(libc::arc4random()) << 32 | u64::from(libc::arc4random()) };
+    // A pattern with both sides, always: flip the first two bits apart.
+    let pattern = (pattern & !0b11) | 0b01;
+    seatbelt::RunMark::new(&files, pattern)
+        .ok_or_else(|| Error::Setup("marking the run's processes".into()))
 }
 
 /// Kill every process still running under this run's profile, wherever it
 /// went: another process group, another session, adopted by launchd. Goes
 /// on until none is left, so one forking as it dies is caught too.
 fn kill_leftovers(mark: &seatbelt::RunMark) {
-    let (Ok(yes), Ok(no)) = (
-        CString::new(mark.yes.as_os_str().as_bytes()),
-        CString::new(mark.no.as_os_str().as_bytes()),
-    ) else {
-        return;
-    };
+    // One file of each side first, so most processes are ruled out at once.
+    let mut checks: Vec<(CString, bool)> = Vec::new();
+    for (yes, no) in mark.yes.iter().zip(&mark.no) {
+        for (file, allowed) in [(yes, true), (no, false)] {
+            let Ok(c) = CString::new(file.as_os_str().as_bytes()) else {
+                return;
+            };
+            checks.push((c, allowed));
+        }
+    }
+    let paired = mark.yes.len().min(mark.no.len());
+    for (file, allowed) in mark.yes[paired..]
+        .iter()
+        .map(|f| (f, true))
+        .chain(mark.no[paired..].iter().map(|f| (f, false)))
+    {
+        let Ok(c) = CString::new(file.as_os_str().as_bytes()) else {
+            return;
+        };
+        checks.push((c, allowed));
+    }
     // SAFETY: getpid has no preconditions.
     let me = unsafe { libc::getpid() };
     let mut pids: Vec<libc::pid_t> = vec![0; 8192];
@@ -143,7 +193,7 @@ fn kill_leftovers(mark: &seatbelt::RunMark) {
         let found: Vec<libc::pid_t> = pids[..n]
             .iter()
             .copied()
-            .filter(|&pid| pid > 1 && pid != me && in_run(pid, &yes, &no))
+            .filter(|&pid| pid > 1 && pid != me && in_run(pid, &checks))
             .collect();
         if found.is_empty() {
             return;
@@ -586,13 +636,7 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
         &temp.0,
     )?;
     let temp_dir = temp_path.to_str().unwrap_or_default().to_owned();
-    // Named after the run's own temp folder, which no other run has.
-    let mark = seatbelt::RunMark::new(
-        temp_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default(),
-    );
+    let mark = run_mark()?;
     rules.push((temp_path, Access::ReadWrite));
     let rules = crate::policy::drop_covered(rules, covers);
     let linked = linked_elsewhere(&rules);

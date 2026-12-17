@@ -112,24 +112,34 @@ const SHARED_DESKTOP: &str = r#"
 (allow mach-lookup)
 "#;
 
-/// Two paths only this run's profile tells apart: it allows one and denies
-/// the other, after every other rule. Any other profile, or no sandbox,
-/// treats them the same, since nothing else knows their names. So a process
-/// is this run's when it is sandboxed and Seatbelt answers yes for one and
-/// no for the other.
+/// What tells this run's processes from every other process: a set of
+/// system files that always exist and nothing can remove or rename (the
+/// sealed system volume), with a random half of them allowed and the rest
+/// denied, after every other rule. Seatbelt can be asked from outside how a
+/// process's profile answers for a path (`sandbox_check`), so a process is
+/// this run's when its answers follow this run's pattern exactly. Another
+/// run has another pattern; any other profile, or no sandbox, answers the
+/// same for all of them. The files must exist: Seatbelt answers no for a
+/// path that does not, whatever the profile says.
 #[derive(Debug)]
 pub(crate) struct RunMark {
-    pub(crate) yes: PathBuf,
-    pub(crate) no: PathBuf,
+    pub(crate) yes: Vec<PathBuf>,
+    pub(crate) no: Vec<PathBuf>,
 }
 
 impl RunMark {
-    pub(crate) fn new(unique: &str) -> Self {
-        let base = format!("/private/var/empty/roomwrap-run-{unique}");
-        Self {
-            yes: PathBuf::from(format!("{base}-yes")),
-            no: PathBuf::from(format!("{base}-no")),
+    /// `files` split by the bits of `pattern`: set allowed, clear denied.
+    /// None unless both sides get at least one file.
+    pub(crate) fn new(files: &[PathBuf], pattern: u64) -> Option<Self> {
+        let (mut yes, mut no) = (Vec::new(), Vec::new());
+        for (i, file) in files.iter().take(64).enumerate() {
+            if pattern >> i & 1 == 1 {
+                yes.push(file.clone());
+            } else {
+                no.push(file.clone());
+            }
         }
+        (!yes.is_empty() && !no.is_empty()).then_some(Self { yes, no })
     }
 }
 
@@ -328,10 +338,20 @@ pub(crate) fn profile(
     }
     // Last of all, so no rule changes them: the marks that tell this run's
     // processes from every other process (see `RunMark`).
-    let yes = param("MARK", &mark.yes);
-    let no = param("MARK", &mark.no);
+    let yes: Vec<String> = mark
+        .yes
+        .iter()
+        .map(|file| format!("(literal {})", param("MARK", file)))
+        .collect();
+    let no: Vec<String> = mark
+        .no
+        .iter()
+        .map(|file| format!("(literal {})", param("MARK", file)))
+        .collect();
     text.push_str(&format!(
-        "(allow file-read-xattr (literal {yes}))\n(deny file-read-xattr (literal {no}))\n"
+        "(allow file-read-xattr {})\n(deny file-read-xattr {})\n",
+        yes.join(" "),
+        no.join(" ")
     ));
     Profile { text, params }
 }
@@ -365,7 +385,7 @@ mod tests {
             Network::Deny,
             Desktop::Private,
             &[],
-            &RunMark::new("test"),
+            &test_mark(),
         );
         let rw = p
             .text
@@ -404,9 +424,16 @@ mod tests {
         assert!(deny > last_allow, "{}", p.text);
     }
 
+    fn test_mark() -> RunMark {
+        let files: Vec<PathBuf> = (0..8)
+            .map(|i| PathBuf::from(format!("/usr/bin/f{i}")))
+            .collect();
+        RunMark::new(&files, 0b1010_0110).unwrap()
+    }
+
     #[test]
     fn the_run_mark_comes_last() {
-        let mark = RunMark::new("abc");
+        let mark = test_mark();
         let p = profile(
             &rules(&[("/private/var", Access::ReadWrite)]),
             &[],
@@ -419,12 +446,32 @@ mod tests {
         let n = lines.len();
         assert!(lines[n - 2].starts_with("(allow file-read-xattr (literal (param \"MARK_"));
         assert!(lines[n - 1].starts_with("(deny file-read-xattr (literal (param \"MARK_"));
-        let value = |line: &str| {
-            let name = line.split('"').nth(1).unwrap();
-            p.params.iter().find(|(k, _)| k == name).unwrap().1.clone()
+        let values = |line: &str| -> Vec<String> {
+            line.split('"')
+                .skip(1)
+                .step_by(2)
+                .map(|name| p.params.iter().find(|(k, _)| k == name).unwrap().1.clone())
+                .collect()
         };
-        assert_eq!(value(lines[n - 2]), mark.yes.to_str().unwrap());
-        assert_eq!(value(lines[n - 1]), mark.no.to_str().unwrap());
+        let strings = |v: &[PathBuf]| -> Vec<String> {
+            v.iter().map(|f| f.to_str().unwrap().to_owned()).collect()
+        };
+        assert_eq!(values(lines[n - 2]), strings(&mark.yes));
+        assert_eq!(values(lines[n - 1]), strings(&mark.no));
+        assert_eq!(mark.yes.len() + mark.no.len(), 8);
+    }
+
+    #[test]
+    fn a_mark_needs_files_on_both_sides() {
+        let files: Vec<PathBuf> = (0..4)
+            .map(|i| PathBuf::from(format!("/usr/bin/f{i}")))
+            .collect();
+        assert!(RunMark::new(&files, 0).is_none());
+        assert!(RunMark::new(&files, 0b1111).is_none());
+        assert!(RunMark::new(&files[..1], 1).is_none());
+        let mark = RunMark::new(&files, 0b0101).unwrap();
+        assert_eq!(mark.yes, [files[0].clone(), files[2].clone()]);
+        assert_eq!(mark.no, [files[1].clone(), files[3].clone()]);
     }
 
     #[test]
@@ -452,7 +499,7 @@ mod tests {
             Network::Deny,
             Desktop::Private,
             &[],
-            &RunMark::new("test"),
+            &test_mark(),
         );
         let last = p.text.lines().rfind(|l| !l.contains("MARK_")).unwrap();
         assert!(last.starts_with("(deny file-write* (literal"), "{last}");
@@ -470,7 +517,7 @@ mod tests {
             Network::Deny,
             Desktop::Private,
             &[],
-            &RunMark::new("test"),
+            &test_mark(),
         );
         let deny = p
             .text
@@ -504,7 +551,7 @@ mod tests {
             Network::Deny,
             Desktop::Private,
             &[],
-            &RunMark::new("test"),
+            &test_mark(),
         );
         assert!(!p.text.contains("(allow default)"), "{}", p.text);
         assert!(p.params.iter().any(|(_, v)| v == odd));
@@ -518,7 +565,7 @@ mod tests {
             Network::Deny,
             Desktop::Private,
             &[],
-            &RunMark::new("test"),
+            &test_mark(),
         );
         let above: Vec<&str> = p
             .params
@@ -531,24 +578,10 @@ mod tests {
 
     #[test]
     fn network_and_desktop_are_off_unless_allowed() {
-        let off = profile(
-            &[],
-            &[],
-            Network::Deny,
-            Desktop::Private,
-            &[],
-            &RunMark::new("test"),
-        );
+        let off = profile(&[], &[], Network::Deny, Desktop::Private, &[], &test_mark());
         assert!(!off.text.contains("network-outbound"));
         assert!(!off.text.contains("(allow mach-lookup)\n"));
-        let on = profile(
-            &[],
-            &[],
-            Network::Allow,
-            Desktop::Shared,
-            &[],
-            &RunMark::new("test"),
-        );
+        let on = profile(&[], &[], Network::Allow, Desktop::Shared, &[], &test_mark());
         assert!(on.text.contains("(allow network-outbound (remote ip))"));
         assert!(on.text.contains("(allow mach-lookup)\n"));
     }

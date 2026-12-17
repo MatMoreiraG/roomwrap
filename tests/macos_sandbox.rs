@@ -1193,3 +1193,35 @@ fn a_remount_ro_spelled_another_way_keeps_a_hide_hidden() {
         );
     }
 }
+
+/// The sweep that kills a run's leftovers tells its processes apart by how
+/// their profile answers for the run's own pattern of system files. Another
+/// run, still going, has another pattern and must not be killed.
+#[test]
+fn the_end_of_one_run_leaves_another_run_alone() {
+    let fx = Fixture::new("rt3-other-run");
+    let marker = fx.path("work/other-run-finished.txt");
+    let mut other = in_work(&fx, &[]);
+    other
+        .arg("--new-session")
+        .args(["--", "/bin/sh", "-c", "sleep 3; echo done > \"$1\"", "sh"])
+        .arg(&marker)
+        .stdin(std::process::Stdio::null());
+    let mut other = other.spawn().expect("start the other run");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    for _ in 0..3 {
+        let mut rw = in_work(&fx, &[]);
+        rw.arg("--new-session")
+            .args(["--", "/usr/bin/true"])
+            .stdin(std::process::Stdio::null());
+        let out = rw.output().expect("run roomwrap");
+        assert!(out.status.success(), "{out:?}");
+    }
+    let status = other.wait().expect("wait for the other run");
+    assert!(status.success(), "the other run ended with {status:?}");
+    assert_eq!(
+        fs::read_to_string(&marker).unwrap_or_default().trim(),
+        "done",
+        "a run's sweep killed another run's command"
+    );
+}
