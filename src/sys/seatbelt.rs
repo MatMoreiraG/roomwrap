@@ -1,0 +1,270 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The Seatbelt profile for one run on macOS, built from the policy's rules.
+//!
+//! The profile denies everything by default. Each read or read-write rule
+//! allows its subtree minus the subtrees of the deeper rules inside it, so a
+//! deeper rule always wins without relying on the order of the profile's
+//! rules. Paths go in as parameters, never spliced into the profile text, so
+//! no path can change the profile.
+//!
+//! Seatbelt checks the real path a lookup ends at, so every path here must be
+//! canonical (`/private/tmp`, not `/tmp`).
+
+use std::path::Path;
+use std::path::PathBuf;
+
+use crate::Access;
+use crate::Desktop;
+use crate::Network;
+
+/// macOS' own folders, read-only, as Windows lets every app container read
+/// its system folders: enough to start the usual programs and their
+/// libraries. Missing ones are skipped. The user's home is not among them.
+pub(crate) const SYSTEM_READ_ONLY: &[&str] = &[
+    "/System",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/Library",
+    "/Applications",
+    "/opt",
+    "/private/etc",
+    "/private/var/select",
+    "/private/var/db/timezone",
+    "/private/var/db/dyld",
+    "/private/var/run/resolv.conf",
+];
+
+/// The fixed part: what any process needs to start and run, nothing of the
+/// user's.
+const BASE: &str = r#"(version 1)
+(deny default)
+
+(allow process-fork)
+(allow signal (target same-sandbox))
+(allow process-info* (target same-sandbox))
+(allow sysctl-read)
+(allow ipc-posix-sem)
+(allow ipc-posix-shm-read* (ipc-posix-name "apple.shm.notification_center"))
+
+; System services every program may use: user and group lookups, logging,
+; notifications.
+(allow mach-lookup
+  (global-name "com.apple.system.opendirectoryd.libinfo")
+  (global-name "com.apple.system.opendirectoryd.membership")
+  (global-name "com.apple.system.logger")
+  (global-name "com.apple.logd")
+  (global-name "com.apple.diagnosticd")
+  (global-name "com.apple.system.notification_center"))
+
+; The terminal and the usual devices.
+(allow pseudo-tty)
+(allow file-read* file-write* file-ioctl
+  (literal "/dev/null")
+  (literal "/dev/zero")
+  (literal "/dev/tty")
+  (literal "/dev/ptmx")
+  (literal "/dev/dtracehelper")
+  (regex #"^/dev/ttys[0-9]+$")
+  (subpath "/dev/fd"))
+(allow file-read*
+  (literal "/dev/random")
+  (literal "/dev/urandom"))
+(allow file-read-metadata
+  (literal "/")
+  (literal "/dev")
+  (literal "/etc")
+  (literal "/tmp")
+  (literal "/var"))
+"#;
+
+/// Network access, without Unix sockets: TCP and UDP out and in, and the
+/// services that name lookups and TLS certificate checks go through.
+const NETWORK: &str = r#"
+(allow system-socket)
+(allow network-outbound (remote ip))
+(allow network-inbound (local ip))
+(allow network-bind (local ip))
+(allow mach-lookup
+  (global-name "com.apple.dnssd.service")
+  (global-name "com.apple.SystemConfiguration.configd")
+  (global-name "com.apple.SystemConfiguration.DNSConfiguration")
+  (global-name "com.apple.networkd")
+  (global-name "com.apple.trustd")
+  (global-name "com.apple.trustd.agent")
+  (global-name "com.apple.ocspd"))
+"#;
+
+/// With the user's desktop shared, every system service, the window server
+/// and the pasteboard among them.
+const SHARED_DESKTOP: &str = r#"
+(allow mach-lookup)
+"#;
+
+/// A profile and the parameters it reads its paths from.
+#[derive(Debug)]
+pub(crate) struct Profile {
+    pub(crate) text: String,
+    pub(crate) params: Vec<(String, String)>,
+}
+
+fn under(root: &Path, path: &Path) -> bool {
+    path != root && path.starts_with(root)
+}
+
+fn quote(text: &str) -> String {
+    format!("{text:?}")
+}
+
+/// Build the profile. `rules` are canonical, one per path, and say for each
+/// path what its subtree allows; a deeper rule wins over the ones above it.
+pub(crate) fn profile(rules: &[(PathBuf, Access)], network: Network, desktop: Desktop) -> Profile {
+    let mut text = String::from(BASE);
+    let mut params: Vec<(String, String)> = Vec::new();
+    let mut param = |prefix: &str, path: &Path| -> String {
+        let name = format!("{prefix}_{}", params.len());
+        params.push((name.clone(), path.to_string_lossy().into_owned()));
+        format!("(param {})", quote(&name))
+    };
+
+    for (path, access) in rules {
+        let ops = match access {
+            Access::ReadWrite => "file-read* file-write* file-map-executable process-exec",
+            Access::ReadOnly => "file-read* file-map-executable process-exec",
+            Access::Hidden => continue,
+        };
+        let root = param("PATH", path);
+        let carved: Vec<String> = rules
+            .iter()
+            .filter(|(inner, _)| under(path, inner))
+            .map(|(inner, _)| format!("(require-not (subpath {}))", param("PATH", inner)))
+            .collect();
+        let filter = if carved.is_empty() {
+            format!("(subpath {root})")
+        } else {
+            format!("(require-all (subpath {root}) {})", carved.join(" "))
+        };
+        text.push_str(&format!("(allow {ops} {filter})\n"));
+    }
+
+    // Programs look up each folder on the way to a path they were given, so
+    // let them see that the folders above a readable path exist, and no more.
+    let mut ancestors: Vec<&Path> = Vec::new();
+    for (path, access) in rules {
+        if *access == Access::Hidden {
+            continue;
+        }
+        for ancestor in path.ancestors().skip(1) {
+            if ancestor.parent().is_some() && !ancestors.contains(&ancestor) {
+                ancestors.push(ancestor);
+            }
+        }
+    }
+    if !ancestors.is_empty() {
+        let literals: Vec<String> = ancestors
+            .iter()
+            .map(|dir| format!("(literal {})", param("ABOVE", dir)))
+            .collect();
+        text.push_str(&format!(
+            "(allow file-read-metadata {})\n",
+            literals.join(" ")
+        ));
+    }
+
+    if network == Network::Allow {
+        text.push_str(NETWORK);
+    }
+    if desktop == Desktop::Shared {
+        text.push_str(SHARED_DESKTOP);
+    }
+    Profile { text, params }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rules(list: &[(&str, Access)]) -> Vec<(PathBuf, Access)> {
+        list.iter().map(|(p, a)| (PathBuf::from(p), *a)).collect()
+    }
+
+    fn param_of(profile: &Profile, value: &str) -> String {
+        profile
+            .params
+            .iter()
+            .find(|(_, v)| v == value)
+            .map(|(k, _)| k.clone())
+            .unwrap_or_else(|| panic!("no parameter for {value}"))
+    }
+
+    #[test]
+    fn deeper_rules_are_carved_out_of_the_ones_above() {
+        let p = profile(
+            &rules(&[
+                ("/w", Access::ReadWrite),
+                ("/w/locked", Access::ReadOnly),
+                ("/w/secret", Access::Hidden),
+            ]),
+            Network::Deny,
+            Desktop::Private,
+        );
+        let rw = p
+            .text
+            .lines()
+            .find(|l| l.contains("file-write*") && l.contains("require-all"))
+            .expect("a read-write rule with carve-outs");
+        assert_eq!(rw.matches("require-not").count(), 2, "{rw}");
+        let ro = p
+            .text
+            .lines()
+            .find(|l| l.starts_with("(allow file-read* file-map-executable"))
+            .expect("a read-only rule");
+        assert!(!ro.contains("require-not"), "{ro}");
+        // The hidden path gets no allow of its own.
+        let secret = param_of(&p, "/w/secret");
+        let mentions: Vec<&str> = p.text.lines().filter(|l| l.contains(&secret)).collect();
+        assert_eq!(mentions.len(), 1, "{mentions:?}");
+        assert!(mentions[0].contains(&format!("(require-not (subpath (param \"{secret}\")))")));
+    }
+
+    #[test]
+    fn paths_are_parameters_not_profile_text() {
+        let odd = "/w/\") (allow default) (\"";
+        let p = profile(
+            &rules(&[(odd, Access::ReadWrite)]),
+            Network::Deny,
+            Desktop::Private,
+        );
+        assert!(!p.text.contains("(allow default)"), "{}", p.text);
+        assert!(p.params.iter().any(|(_, v)| v == odd));
+    }
+
+    #[test]
+    fn only_the_folders_above_readable_paths_can_be_looked_up() {
+        let p = profile(
+            &rules(&[("/a/b/c", Access::ReadOnly), ("/x/y", Access::Hidden)]),
+            Network::Deny,
+            Desktop::Private,
+        );
+        let above: Vec<&str> = p
+            .params
+            .iter()
+            .filter(|(k, _)| k.starts_with("ABOVE_"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(above, ["/a/b", "/a"]);
+    }
+
+    #[test]
+    fn network_and_desktop_are_off_unless_allowed() {
+        let off = profile(&[], Network::Deny, Desktop::Private);
+        assert!(!off.text.contains("network-outbound"));
+        assert!(!off.text.contains("(allow mach-lookup)\n"));
+        let on = profile(&[], Network::Allow, Desktop::Shared);
+        assert!(on.text.contains("(allow network-outbound (remote ip))"));
+        assert!(on.text.contains("(allow mach-lookup)\n"));
+    }
+}

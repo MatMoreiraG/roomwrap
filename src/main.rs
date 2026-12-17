@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The `roomwrap` command line. It takes bubblewrap's options, with Windows
+//! The `roomwrap` command line. It takes bubblewrap's options, with native
 //! paths, so a `bwrap` command line moves over with as few changes as
 //! possible. The README lists what each bubblewrap option does here.
 
@@ -20,17 +20,29 @@ use roomwrap::Policy;
 /// from the command's exit code.
 const ROOMWRAP_FAILURE: u8 = 125;
 
-const USAGE: &str = "\
-usage: roomwrap [OPTIONS...] [--] COMMAND [ARGS...]
-
+#[cfg(not(target_os = "macos"))]
+const INTRO: &str = "\
 Run COMMAND in a fresh Windows app container. Like a new bwrap sandbox, it
 starts with access to none of your files (Windows itself stays readable)
 and uses only what the options below give it. TEMP and TMP point to the
 container's own folder, deleted after the run, its windows go to a desktop
 of its own, and everything the command starts is killed when it exits. No
-administrator rights needed.
+administrator rights needed.";
 
-bubblewrap options (SRC and DEST must be the same path; Windows can't remap):
+#[cfg(target_os = "macos")]
+const INTRO: &str = "\
+Run COMMAND under a Seatbelt profile made for the run. Like a new bwrap
+sandbox, it starts with access to none of your files (macOS' own folders
+stay readable) and uses only what the options below give it. TMPDIR, TMP
+and TEMP point to a folder of the run's own, deleted after the run. No
+administrator rights needed.";
+
+fn usage() -> String {
+    format!("usage: roomwrap [OPTIONS...] [--] COMMAND [ARGS...]\n\n{INTRO}\n\n{OPTIONS}")
+}
+
+const OPTIONS: &str = "\
+bubblewrap options (SRC and DEST must be the same path; there is no remapping):
   --bind SRC DEST          read and write SRC
   --bind-try SRC DEST      same, skipped if SRC does not exist
   --dev-bind[-try] SRC DEST   same as --bind
@@ -53,13 +65,18 @@ bubblewrap options (SRC and DEST must be the same path; Windows can't remap):
 roomwrap options:
   --hide PATH              same as --tmpfs PATH
   --share-desktop          use your desktop: COMMAND's windows show up, and it
-                           can see your windows and use your clipboard
-  --profile NAME           app container and grants to use (default: default)
-  --revoke                 with the same path options and no COMMAND: remove
-                           the ACL entries runs left on those paths, then exit
-  --allow-loopback         alone, as an administrator, once (an installer
-                           does it): let runs with network reach localhost
-  --disallow-loopback      alone, as an administrator: undo --allow-loopback
+                           can see your windows and use your clipboard (on
+                           macOS: every system service)
+  --profile NAME           Windows: app container and grants to use
+                           (default: default)
+  --revoke                 Windows: with the same path options and no
+                           COMMAND, remove the ACL entries runs left on those
+                           paths, then exit
+  --allow-loopback         Windows: alone, as an administrator, once (an
+                           installer does it): let runs with network reach
+                           localhost. Nothing to do on macOS
+  --disallow-loopback      Windows: alone, as an administrator: undo
+                           --allow-loopback
   -h, --help               show this help
   --version                show the version
 
@@ -79,7 +96,7 @@ enum Action {
 enum Fallback {
     /// Accept it silently: the app container already gives the same effect.
     Covered,
-    /// Accept it and warn on stderr: the effect is missing on Windows.
+    /// Accept it and warn on stderr: the effect is missing here.
     Warn(&'static str),
     /// Refuse to run: ignoring it could change what the command can touch.
     Refuse(&'static str),
@@ -95,20 +112,20 @@ fn fallback(flag: &str) -> Option<(usize, Fallback)> {
         "--cap-drop" => (1, Covered),
         "--unshare-pid" => (
             0,
-            Warn("Windows has no process namespace; the command can still see other processes"),
+            Warn("no process namespace here; the command can still see other processes"),
         ),
-        "--unshare-uts" => (0, Warn("Windows has no hostname namespace")),
-        "--unshare-cgroup" | "--unshare-cgroup-try" => (0, Warn("Windows has no cgroups")),
-        "--as-pid-1" => (0, Warn("Windows has no process namespace")),
+        "--unshare-uts" => (0, Warn("no hostname namespace here")),
+        "--unshare-cgroup" | "--unshare-cgroup-try" => (0, Warn("no cgroups here")),
+        "--as-pid-1" => (0, Warn("no process namespace here")),
         "--new-session" => (0, Warn("the command still shares roomwrap's console")),
-        "--proc" | "--dev" | "--mqueue" => (1, Warn("Windows has no such filesystem to mount")),
-        "--hostname" => (1, Warn("Windows has no hostname namespace")),
+        "--proc" | "--dev" | "--mqueue" => (1, Warn("no such filesystem to mount here")),
+        "--hostname" => (1, Warn("no hostname namespace here")),
         "--argv0" => (1, Warn("not supported yet; the command gets its own name")),
-        "--exec-label" | "--file-label" => (1, Warn("Windows has no SELinux labels")),
+        "--exec-label" | "--file-label" => (1, Warn("no SELinux labels here")),
         "--perms" | "--size" => (1, Warn("only applies to files roomwrap would create")),
-        "--cap-add" => (1, Refuse("the app container holds no privileges to add")),
-        "--uid" | "--gid" => (1, Refuse("Windows has no user namespace to map IDs in")),
-        "--seccomp" | "--add-seccomp-fd" => (1, Refuse("Windows has no seccomp filter")),
+        "--cap-add" => (1, Refuse("the sandbox holds no privileges to add")),
+        "--uid" | "--gid" => (1, Refuse("no user namespace to map IDs in here")),
+        "--seccomp" | "--add-seccomp-fd" => (1, Refuse("no seccomp filter here")),
         "--dir" | "--chmod" | "--symlink" => (
             if flag == "--dir" { 1 } else { 2 },
             Refuse("without a private mount namespace this would change your real files"),
@@ -120,9 +137,9 @@ fn fallback(flag: &str) -> Option<(usize, Fallback)> {
         | "--userns-block-fd" | "--userns" | "--userns2" | "--pidns" => {
             (1, Refuse("roomwrap does not take file descriptors"))
         }
-        "--overlay-src" | "--tmp-overlay" => (1, Refuse("Windows has no overlay mounts")),
-        "--ro-overlay" => (1, Refuse("Windows has no overlay mounts")),
-        "--overlay" => (2, Refuse("Windows has no overlay mounts")),
+        "--overlay-src" | "--tmp-overlay" => (1, Refuse("no overlay mounts here")),
+        "--ro-overlay" => (1, Refuse("no overlay mounts here")),
+        "--overlay" => (2, Refuse("no overlay mounts here")),
         _ => return None,
     })
 }
@@ -136,7 +153,7 @@ fn lexical_key(path: &str) -> String {
     key.to_lowercase()
 }
 
-/// bubblewrap mounts SRC at DEST. Windows has no mount namespace, so the
+/// bubblewrap mounts SRC at DEST. Windows and macOS have no mount namespace here, so the
 /// command sees each path where it really is: SRC and DEST must match.
 fn same_path(flag: &str, src: &str, dest: &str) -> Result<(), String> {
     if lexical_key(src) == lexical_key(dest) {
@@ -148,7 +165,7 @@ fn same_path(flag: &str, src: &str, dest: &str) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "{flag} {src} {dest}: roomwrap can't put a path somewhere else on Windows, \
+        "{flag} {src} {dest}: roomwrap can't put a path somewhere else, \
          so SRC and DEST must be the same path"
     ))
 }
@@ -283,13 +300,13 @@ fn main() -> ExitCode {
             action
         }
         Err(message) => {
-            eprintln!("roomwrap: {message}\n\n{USAGE}");
+            eprintln!("roomwrap: {message}\n\n{}", usage());
             return ExitCode::from(ROOMWRAP_FAILURE);
         }
     };
     match action {
         Action::Help => {
-            println!("{USAGE}");
+            println!("{}", usage());
             ExitCode::SUCCESS
         }
         Action::Version => {
@@ -516,8 +533,8 @@ mod tests {
     }
 
     #[test]
-    fn run_is_unsupported_off_windows() {
-        if cfg!(windows) {
+    fn run_is_unsupported_off_windows_and_macos() {
+        if cfg!(any(windows, target_os = "macos")) {
             return;
         }
         let err = roomwrap::run(&Policy::new(), &Command::new("true")).unwrap_err();

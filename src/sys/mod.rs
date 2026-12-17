@@ -2,6 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod seatbelt;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -13,7 +18,16 @@ pub(crate) use windows::revoke;
 #[cfg(windows)]
 pub(crate) use windows::run;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) use macos::allow_loopback;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::disallow_loopback;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::revoke;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::run;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod unsupported {
     use crate::Command;
     use crate::Error;
@@ -21,7 +35,7 @@ mod unsupported {
     use crate::Policy;
 
     const MESSAGE: &str =
-        "roomwrap only confines commands on Windows; use bubblewrap (bwrap) on Linux";
+        "roomwrap only confines commands on Windows and macOS; use bubblewrap (bwrap) on Linux";
 
     pub(crate) fn run(_policy: &Policy, _command: &Command) -> Result<ExitCode, Error> {
         Err(Error::Unsupported(MESSAGE.to_string()))
@@ -39,11 +53,11 @@ mod unsupported {
         Err(Error::Unsupported(MESSAGE.to_string()))
     }
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) use unsupported::allow_loopback;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) use unsupported::disallow_loopback;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) use unsupported::revoke;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) use unsupported::run;

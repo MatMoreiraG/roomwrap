@@ -4,11 +4,11 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MPL-2.0 AND Apache-2.0"
-description = "bubblewrap for Windows: run a command in an app container with only the files and network you give it"
+description = "bubblewrap for Windows and macOS: run a command in a sandbox with only the files and network you give it"
 repository = "https://github.com/matmoreirag/roomwrap"
 readme = "README.md"
-keywords = ["sandbox", "windows", "bubblewrap", "security", "agents"]
-categories = ["command-line-utilities", "os::windows-apis"]
+keywords = ["sandbox", "windows", "macos", "bubblewrap", "security"]
+categories = ["command-line-utilities", "os::windows-apis", "os::macos-apis"]
 publish = false
 
 [lib]
@@ -25,6 +25,9 @@ sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 anyhow = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.61"
