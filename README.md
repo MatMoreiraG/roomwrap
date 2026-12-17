@@ -146,7 +146,9 @@ On other platforms the crate compiles but `run` returns `Error::Unsupported`.
   `--tmpfs` path, or an `--ro-bind` path inside a `--bind`, stops inheriting
   the entries for this run's capabilities: its inherited entries are copied
   in as its own, minus those, and inheritance is cut. When the run ends it
-  gets back the entries it had and inherits again.
+  gets back the entries it had and inherits again. Runs at the same time
+  share the cut: the first saves the path's own entries under
+  `%LOCALAPPDATA%\roomwrap\carves`, and the last one to end puts them back.
 - No network capability means no network. With the network on, the container
   takes one of 16 fixed names (`rw.loopback.0` to `rw.loopback.15`), held by
   a named mutex for the run; `--allow-loopback` exempts those names from the
@@ -185,13 +187,11 @@ Some low-level helpers come from OpenAI Codex's Windows sandbox; see
 - **Programs outside Windows' own folders need a bind.** Tools installed under
   your profile (for example `%USERPROFILE%\.cargo\bin`) only run when bound
   with `--ro-bind`.
-- **One run at a time per hidden or read-only carve-out.** The cut-off
-  inheritance is undone when a run ends, so two runs at once that hide the
-  same path inside a bind can undo each other's change early.
 - If roomwrap is killed during a run, the container stays behind (it matches
-  no future run), and so may the cut-off inheritance of a hidden or
-  read-only path inside a bind. `icacls PATH /inheritance:e` turns
-  inheritance back on.
+  no future run), and so does the cut-off inheritance of a hidden or
+  read-only path inside a bind, until the next run that cuts the same path
+  puts it back. `icacls PATH /inheritance:e` turns inheritance back on by
+  hand.
 
 ## Building
 
