@@ -84,10 +84,12 @@ const BASE: &str = r#"(version 1)
 "#;
 
 /// Network access, without Unix sockets: TCP and UDP out and in, and the
-/// services that name lookups and TLS certificate checks go through.
+/// services and the one socket that name lookups and TLS certificate checks
+/// go through.
 const NETWORK: &str = r#"
 (allow system-socket)
 (allow network-outbound (remote ip))
+(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
 (allow network-inbound (local ip))
 (allow network-bind (local ip))
 (allow mach-lookup
@@ -266,7 +268,8 @@ mod tests {
         assert!(!off.text.contains("network-outbound"));
         assert!(!off.text.contains("(allow mach-lookup)\n"));
         let on = profile(&[], Network::Allow, Desktop::Shared);
-        assert!(on.text.contains("(allow network-outbound (remote ip))"));
+        assert!(on.text.contains("(allow network-outbound (remote ip))
+(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))"));
         assert!(on.text.contains("(allow mach-lookup)\n"));
     }
 }

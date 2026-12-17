@@ -181,9 +181,9 @@ On macOS:
   `--bind` holds whatever order the profile is read in. Paths go in as
   profile parameters, never as profile text. Nothing is written to disk, so
   runs at the same time never touch each other.
-- macOS' own folders are readable, and so are the names (not the contents)
-  of the folders above each readable path, so programs can find their way
-  to it.
+- macOS' own folders are readable, and so are the list of folders at the
+  top of the disk and the names (not the contents) of the folders above each
+  readable path, so programs can find their way to it.
 - The command may use only the system services every program needs (user
   lookups, logging, notifications), plus name lookups and certificate checks
   with the network on. No window server, no pasteboard, no Keychain.
@@ -242,6 +242,10 @@ On macOS:
 - **In a terminal, what the command leaves running is not killed.** The
   command stays in the terminal's process group so it can read the terminal;
   with input from a pipe or file, leftovers are killed.
+- **A path you did not bind gives "Operation not permitted", not "No such
+  file".** Most programs treat both as a missing file, but a few stop: git
+  does when it may not read `~/.gitconfig`, so bind the home read-only or
+  point `HOME` at a bound folder.
 - **Programs outside macOS' own folders need a bind**, as on Windows: tools
   under your home (for example `~/.cargo/bin`) only run when bound with
   `--ro-bind`. Homebrew under `/opt/homebrew` is readable.

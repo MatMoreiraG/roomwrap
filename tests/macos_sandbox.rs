@@ -208,8 +208,12 @@ fn your_home_is_not_readable_unless_bound() {
 #[test]
 fn common_programs_start() {
     let fx = Fixture::new("programs");
+    // git stops on a config file it may not read, so HOME points at a bound folder, as it does
+    // when roomwrap runs with the home bound.
+    let mut rw = fx.roomwrap();
+    rw.arg("--setenv").arg("HOME").arg(fx.path("work"));
     let out = sh(
-        fx.roomwrap(),
+        rw,
         "git --version && /usr/bin/env true && date > /dev/null && ls /usr/bin > /dev/null && echo ok",
     );
     assert!(out.status.success());
