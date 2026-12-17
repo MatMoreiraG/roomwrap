@@ -129,9 +129,9 @@ impl Drop for RunAcls {
 }
 
 /// Cut hidden paths, and read-only paths under a writable rule, out of the
-/// ACEs they inherit for this run's capabilities.
-fn run_acls(rules: &[(PathBuf, Access)], caps: &[Sid]) -> Result<RunAcls, Error> {
-    let sids: Vec<*mut c_void> = caps.iter().map(Sid::as_ptr).collect();
+/// ACEs they inherit for the capabilities of the rules above them. A path's
+/// own capability stays, so a read-only path can still be read.
+fn run_acls(rules: &[(PathBuf, Access)], caps: &[(PathBuf, Sid)]) -> Result<RunAcls, Error> {
     let mut acls = RunAcls::default();
     for (path, access) in rules {
         let needed = match access {
@@ -144,6 +144,11 @@ fn run_acls(rules: &[(PathBuf, Access)], caps: &[Sid]) -> Result<RunAcls, Error>
         if !needed {
             continue;
         }
+        let sids: Vec<*mut c_void> = caps
+            .iter()
+            .filter(|(root, _)| path_key(root) != path_key(path) && contains(root, path))
+            .map(|(_, sid)| sid.as_ptr())
+            .collect();
         if let Some(c) =
             unsafe { carve::carve(path, &sids) }.map_err(|e| setup_error("cut off", path, e))?
         {
@@ -155,7 +160,7 @@ fn run_acls(rules: &[(PathBuf, Access)], caps: &[Sid]) -> Result<RunAcls, Error>
 
 /// Put each rule's allow ACE in place and return the capabilities the
 /// container must hold. Hidden paths get no ACE and no capability.
-fn prepare(profile: &str, rules: &[(PathBuf, Access)]) -> Result<Vec<Sid>, Error> {
+fn prepare(profile: &str, rules: &[(PathBuf, Access)]) -> Result<Vec<(PathBuf, Sid)>, Error> {
     let mut caps = Vec::new();
     for (path, access) in rules {
         if *access == Access::Hidden {
@@ -181,7 +186,7 @@ fn prepare(profile: &str, rules: &[(PathBuf, Access)]) -> Result<Vec<Sid>, Error
                 .map_err(|e| setup_error("grant read", path, e))?;
             }
         }
-        caps.push(sid);
+        caps.push((path.clone(), sid));
     }
     Ok(caps)
 }
@@ -298,7 +303,7 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
             .collect::<Result<_, _>>()?,
         Network::Deny => Vec::new(),
     };
-    let mut caps: Vec<*mut c_void> = rule_caps.iter().map(Sid::as_ptr).collect();
+    let mut caps: Vec<*mut c_void> = rule_caps.iter().map(|(_, sid)| sid.as_ptr()).collect();
     caps.push(nul.as_ptr());
     caps.extend(network.iter().map(Sid::as_ptr));
 

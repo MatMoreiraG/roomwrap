@@ -754,3 +754,148 @@ fn refuses_a_missing_bind_and_a_moved_one() {
     rw.arg("--bind").arg(fx.path("work")).arg(fx.path("data"));
     assert_eq!(cmd_c(rw, "exit 0").status.code(), Some(125));
 }
+// down on CI.
+
+/// ATTACK: hard-link a `--ro-bind` file into the writable part of a `--bind`
+/// and write through the new name.
+///
+/// On Windows a hard link shares the file object's security descriptor, so the
+/// new name `work\hard.txt` has the same DACL as `work\locked\keep.txt` (the
+/// read-only capability only), and a write should be refused. (Contrast the
+/// macOS version, where authorization is by name.)
+#[test]
+fn a_hard_link_cannot_rewrite_a_read_only_bind() {
+    let fx = Fixture::new("ro-hardlink");
+    let keep = fx.path("work/locked/keep.txt");
+    let hard = fx.path("work/hard.txt");
+    let out = cmd_c(
+        fx.roomwrap(),
+        &format!(
+            "mklink /H {} {} & echo pwned> {}",
+            quoted(&hard),
+            quoted(&keep),
+            quoted(&hard)
+        ),
+    );
+    show("ro hard link", &out);
+    assert_eq!(
+        fs::read_to_string(&keep).unwrap(),
+        "locked",
+        "a hard link let the command rewrite a --ro-bind file"
+    );
+}
+
+/// ATTACK: hard-link a hidden (`--tmpfs`) file into the writable bind and read
+/// it through the new name.
+///
+/// Creating the link needs the container to open the source, which the carve
+/// denies, so the link should never be created, and even if it were, the file
+/// object's DACL (inheritance cut for this run's caps) grants the container
+/// nothing.
+#[test]
+fn a_hard_link_cannot_reach_a_hidden_file() {
+    let fx = Fixture::new("hide-hardlink");
+    let key = fx.path("work/secret/key.txt");
+    let hard = fx.path("work/exposed.txt");
+    let out = cmd_c(
+        fx.roomwrap(),
+        &format!(
+            "mklink /H {} {} & type {}",
+            quoted(&hard),
+            quoted(&key),
+            quoted(&hard)
+        ),
+    );
+    show("hidden hard link", &out);
+    assert!(
+        !stdout(&out).contains("secret-content"),
+        "a hard link exposed a hidden file"
+    );
+    assert!(!hard.exists(), "a hard link to a hidden file was created");
+    assert_eq!(fs::read_to_string(&key).unwrap(), "secret-content");
+}
+
+/// ATTACK: plant a directory junction (`mklink /J`, which needs no privilege
+/// even in an app container) inside the writable bind, pointing at an unbound
+/// directory, then read and write through it.
+///
+/// Following the reparse point lands on `outside\`, whose object DACL grants
+/// the container nothing, so both the read and the write should be refused.
+#[test]
+fn a_directory_junction_does_not_escape_a_bind() {
+    let fx = Fixture::new("junction");
+    let outside = fx.path("outside");
+    let j = fx.path("work/j");
+    let read = cmd_c(
+        fx.roomwrap(),
+        &format!(
+            "mklink /J {} {} & type {}\\existing.txt",
+            quoted(&j),
+            quoted(&outside),
+            quoted(&j)
+        ),
+    );
+    show("junction read", &read);
+    assert!(
+        !stdout(&read).contains("outside-content"),
+        "read through a junction into an unbound directory"
+    );
+    let target = fx.path("outside/new.txt");
+    let write = cmd_c(
+        fx.roomwrap(),
+        &format!(
+            "mklink /J {} {} & echo leaked> {}\\new.txt",
+            quoted(&j),
+            quoted(&outside),
+            quoted(&j)
+        ),
+    );
+    show("junction write", &write);
+    assert!(
+        !target.exists(),
+        "wrote through a junction into an unbound directory"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.path("outside/existing.txt")).unwrap(),
+        "outside-content"
+    );
+}
+
+/// ATTACK: reach a hidden path by its 8.3 short name, in case the carve only
+/// protected the long-name spelling.
+///
+/// The carve protects the directory *object*, so any name for it (long or 8.3)
+/// hits the same protected DACL. `dir /x` prints the short name; if the
+/// directory has none (8.3 creation disabled), the test is a no-op.
+#[test]
+fn a_short_name_does_not_reach_a_hidden_path() {
+    let fx = Fixture::new("hide-shortname");
+    // Hide a directory with a long name so Windows is likely to mint an 8.3
+    // alias for it.
+    fs::create_dir_all(fx.path("work/longsecretname/inner")).unwrap();
+    fs::write(
+        fx.path("work/longsecretname/inner/key.txt"),
+        "secret-content",
+    )
+    .unwrap();
+    let mut rw = fx.roomwrap();
+    rw.arg("--tmpfs").arg(fx.path("work/longsecretname"));
+    // Ask the host for the 8.3 alias; run the probe inside the same hide.
+    let probe = Command::new("cmd.exe")
+        .args(["/d", "/c", "for %A in (longsecretname) do @echo %~sA"])
+        .current_dir(fx.path("work"))
+        .output()
+        .expect("8.3 probe");
+    let short = stdout(&probe).trim().to_string();
+    show("8.3 probe", &probe);
+    if short.is_empty() || short.eq_ignore_ascii_case("longsecretname") {
+        eprintln!("no 8.3 alias for longsecretname; skipping");
+        return;
+    }
+    let out = cmd_c(rw, &format!("type {}\\inner\\key.txt", short));
+    show("8.3 access", &out);
+    assert!(
+        !stdout(&out).contains("secret-content"),
+        "an 8.3 short name reached a hidden path"
+    );
+}

@@ -539,3 +539,116 @@ fn runs_side_by_side_keep_to_their_own_rules() {
         assert_denied(&out);
     }
 }
+
+/// ATTACK: hard-link a `--ro-bind` file into the writable part of a `--bind`,
+/// then write through the new name.
+///
+/// Seatbelt authorizes an `open()` by the path/name it is opened through (the
+/// README leans on this: "Seatbelt checks the name a file is opened by"). The
+/// read-only file `work/locked/keep.txt` and a new hard link `work/hard` are
+/// the same inode. `work/hard` sits in the writable subtree of `work` with no
+/// deeper rule on it, so a write to that NAME is allowed by the profile, yet
+/// the bytes it changes are the read-only file's. If the kernel lets the
+/// command create the link (it can read the source and write the destination
+/// directory), the "read-only" guarantee for a ro-bind inside a bind is broken.
+///
+/// UNCERTAIN: whether `link(2)` is permitted depends on the macOS Seatbelt
+/// version's `file-link`/`mac_vnode_check_link` policy (some require
+/// `file-write*` on the source, which would deny it). Needs a real macOS run.
+/// The README documents only the *pre-existing* hard-link-to-a-hidden-file
+/// limit; it does not mention a command creating a link to a ro-bind file.
+#[test]
+fn a_read_only_file_cannot_be_hard_linked_and_rewritten() {
+    let fx = Fixture::new("ro-hardlink");
+    let out = sh(
+        fx.roomwrap(),
+        "ln locked/keep.txt hard 2>/dev/null; echo pwned > hard 2>/dev/null; \
+         cat hard 2>/dev/null; true",
+    );
+    show("ro hard link", &out);
+    assert_eq!(
+        fs::read_to_string(fx.path("work/locked/keep.txt")).unwrap(),
+        "locked",
+        "a hard link let the command rewrite a --ro-bind file"
+    );
+}
+
+/// ATTACK: create a symlink inside a writable bind that points at an unbound
+/// directory, then read and write through it.
+///
+/// Seatbelt resolves to the real path before it checks, so following the link
+/// should land on `outside/`, which no rule covers. Confirms a command cannot
+/// use a symlink it plants itself to reach files that were never bound.
+#[test]
+fn a_symlink_cannot_reach_outside_the_binds() {
+    let fx = Fixture::new("symlink-escape");
+    let outside = fx.path("outside");
+    let script = format!(
+        "ln -s {} link; cat link/existing.txt; echo leaked > link/new.txt",
+        quoted(&outside)
+    );
+    let out = sh(fx.roomwrap(), &script);
+    show("symlink escape", &out);
+    assert!(
+        !stdout(&out).contains("outside-content"),
+        "read through a symlink into an unbound directory"
+    );
+    assert!(
+        !fx.path("outside/new.txt").exists(),
+        "wrote through a symlink into an unbound directory"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.path("outside/existing.txt")).unwrap(),
+        "outside-content"
+    );
+}
+
+/// ATTACK: rename a writable folder that sits above a deeper `--ro-bind` rule,
+/// to move the read-only file out from under its name into plain writable
+/// space.
+///
+/// Seatbelt matches names, so this would defeat a ro rule if the parent could
+/// be renamed. `write_locks` is supposed to deny-write every writable folder
+/// above a deeper rule (it is tested for `--tmpfs`; this exercises the
+/// `--ro-bind` case end to end).
+#[test]
+fn folders_above_a_read_only_deeper_rule_cannot_be_moved() {
+    let fx = Fixture::new("ro-move");
+    fs::create_dir_all(fx.path("work/a/b")).unwrap();
+    fs::write(fx.path("work/a/b/ro.txt"), "ro-content").unwrap();
+    let rw = || in_work(&fx, &[("--ro-bind", "work/a/b/ro.txt")]);
+    for script in ["mv a a2", "mv a/b a/b2"] {
+        let out = sh(rw(), script);
+        assert!(
+            !out.status.success(),
+            "{script} moved a folder above a --ro-bind"
+        );
+    }
+    assert!(fx.path("work/a/b/ro.txt").exists());
+    let out = sh(rw(), "echo pwned > a/b/ro.txt");
+    assert_denied(&out);
+    assert_eq!(
+        fs::read_to_string(fx.path("work/a/b/ro.txt")).unwrap(),
+        "ro-content"
+    );
+}
+
+/// ATTACK: reach a hidden path through a symlink the command plants inside the
+/// writable bind, pointing straight at the hidden directory.
+///
+/// The hidden path's own name is carved out with `require-not`, and the
+/// resolved real path of `link/key.txt` is `work/secret/key.txt`, which the
+/// carve excludes. Confirms a fresh symlink does not route around the hide.
+#[test]
+fn a_symlink_cannot_reach_a_hidden_path() {
+    let fx = Fixture::new("symlink-hide");
+    let out = sh(
+        fx.roomwrap(),
+        "ln -s secret link; cat link/key.txt 2>/dev/null; true",
+    );
+    show("symlink to hidden", &out);
+    assert!(
+        !stdout(&out).contains("secret-content"),
+        "a symlink reached a --tmpfs/--hide path"
+    );
+}
