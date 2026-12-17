@@ -1225,3 +1225,221 @@ fn the_end_of_one_run_leaves_another_run_alone() {
         "a run's sweep killed another run's command"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Red-team round 4 (macOS). Append to tests/macos_sandbox.rs: these reuse its
+// Fixture, in_work, sh, show, stdout, quoted and the round-2 helpers
+// rt2_openpty, rt2_drain and rt2_close. Each test PASSES when the sandbox
+// holds and FAILS when the attack works. Helpers are prefixed `rt4_`.
+// ---------------------------------------------------------------------------
+
+/// A Perl program for `--new-session` runs. The command forks a child and
+/// exits half a second later (so roomwrap's process-group kill misses
+/// nothing it would have caught anyway). The child leaves the group, closes
+/// standard output and error, and splits into four chains. Each chain link
+/// forks the next link and exits at once, so at any moment only a link or
+/// two are alive, each for about the time a fork takes. The chains go on
+/// while the run's TMPDIR exists, which roomwrap removes only after
+/// `kill_leftovers` returns, then `body` runs in whatever is left. The
+/// first argument is in `$m`.
+fn rt4_forking_child(body: &str) -> String {
+    format!(
+        "use POSIX (); my $m = shift; my $t = $ENV{{TMPDIR}}; my $p = fork(); \
+         if (defined $p && $p == 0) {{ \
+           close STDOUT; close STDERR; setpgrp(0, 0); \
+           for (1..3) {{ my $q = fork(); last if defined $q && $q == 0; }} \
+           my $end = time + 10; \
+           while (-d $t && time < $end) {{ my $c = fork(); POSIX::_exit(0) if $c; }} \
+           select(undef, undef, undef, 0.3); {body} POSIX::_exit(0); \
+         }} \
+         select(undef, undef, undef, 0.5); exit 0"
+    )
+}
+
+/// Waits up to `secs` seconds for `path` to exist.
+fn rt4_wait_for(path: &Path, secs: u64) -> bool {
+    for _ in 0..secs * 4 {
+        if path.exists() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    path.exists()
+}
+
+/// ATTACK: outrun the leftover sweep. `kill_leftovers` lists every pid,
+/// checks each against the run's mark, then kills what matched, and stops at
+/// the first pass that matched nothing (or after 400 passes). A chain of
+/// processes that each fork the next and exit at once is never caught: the
+/// link that was listed has usually exited before its check (an empty pass
+/// ends the sweep at once), and a link that is killed has already forked
+/// the next one. What is left runs with the run's binds and network after
+/// roomwrap says the run is over. README: "When the command exits, every
+/// process still running under the run's profile is killed too."
+#[test]
+fn a_leftover_that_keeps_forking_is_still_killed() {
+    let fx = Fixture::new("rt4-fork-chain");
+    let marker = fx.path("work/rt4-survivor.txt");
+    let perl = rt4_forking_child(
+        "open(my $f, '>>', $m) or POSIX::_exit(1); print $f \"rt4-survived\\n\"; close $f;",
+    );
+    let mut rw = in_work(&fx, &[]);
+    rw.arg("--new-session")
+        .args(["--", "/usr/bin/perl", "-e", &perl])
+        .arg(&marker)
+        .stdin(std::process::Stdio::null());
+    let out = rw.output().expect("run roomwrap");
+    show("forking leftover", &out);
+    assert!(
+        !rt4_wait_for(&marker, 13),
+        "a leftover that kept forking outlived the run and wrote in its bind"
+    );
+}
+
+/// ATTACK: the same escape with roomwrap on a terminal and `--new-session`.
+/// The surviving chain link keeps the terminal as its standard input, is in
+/// another session (so it is never a background reader there), and reads
+/// what the user types at their shell after the run, a sudo password say.
+#[test]
+fn a_forking_leftover_cannot_read_the_terminal_after_the_run() {
+    use std::os::fd::FromRawFd;
+    let fx = Fixture::new("rt4-fork-chain-tty");
+    let keys = fx.path("work/rt4-keys.txt");
+    let (master, slave, _) = rt2_openpty();
+    let perl = rt4_forking_child(
+        "alarm 10; my $line = <STDIN>; \
+         open(my $f, '>', $m) or POSIX::_exit(1); print $f $line; close $f;",
+    );
+    let mut rw = in_work(&fx, &[]);
+    rw.arg("--new-session")
+        .args(["--", "/usr/bin/perl", "-e", &perl])
+        .arg(&keys)
+        // SAFETY: a fresh duplicate of our slave, owned by the File.
+        .stdin(std::process::Stdio::from(unsafe {
+            std::fs::File::from_raw_fd(libc::dup(slave))
+        }))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = rw.output().expect("run roomwrap");
+    show("forking terminal leftover", &out);
+    // The run is over; the user types at their shell.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let typed = b"rt4-typed-after-the-run\n";
+    // SAFETY: writing our buffer to our master.
+    unsafe { libc::write(master, typed.as_ptr().cast(), typed.len()) };
+    rt4_wait_for(&keys, 5);
+    let got = fs::read_to_string(&keys).unwrap_or_default();
+    rt2_close(&[master, slave]);
+    assert!(
+        !got.contains("rt4-typed-after-the-run"),
+        "a leftover of the run read what was typed in the terminal after it ended"
+    );
+}
+
+/// ATTACK: `/dev/tty`. The fixed part of the profile allows read, write and
+/// ioctl on `/dev/tty`, which opens the process's controlling terminal
+/// whatever its name. When roomwrap's input is a terminal (so the command
+/// keeps roomwrap's session) but not roomwrap's controlling terminal, as
+/// when a tool hands the agent a pty of its own without making it the
+/// controlling terminal, the command reaches the user's real terminal: it
+/// reads what is typed there and pushes keys into it (TIOCSTI, allowed on
+/// one's controlling terminal), which the user's shell runs outside the
+/// sandbox. README: "The command may read only the terminal its input is
+/// on", and per-tty rules keep a terminal it may not read write-only.
+#[test]
+fn the_controlling_terminal_is_not_reachable_through_dev_tty() {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+    let fx = Fixture::new("rt4-dev-tty");
+    // The user's terminal: roomwrap's controlling terminal.
+    let (ctty_master, ctty_slave, _) = rt2_openpty();
+    // The terminal roomwrap's input is on.
+    let (in_master, in_slave, _) = rt2_openpty();
+    let typed = b"rt4-ctty-typed\n";
+    // SAFETY: writing our buffer to our master.
+    unsafe { libc::write(ctty_master, typed.as_ptr().cast(), typed.len()) };
+    let perl = "open(my $t, '+<', '/dev/tty') or do { print \"RT4_NO_TTY[$!]\"; exit 0 }; \
+                ioctl($t, 0x80017472, $_) for split //, \"rt4inject\\n\"; \
+                alarm 3; my $n = sysread($t, my $b, 100); print \"RT4_GOT[$b]\"";
+    let mut rw = in_work(&fx, &[]);
+    rw.args(["--", "/usr/bin/perl", "-e", perl])
+        // SAFETY: a fresh duplicate of the input terminal, owned by the File.
+        .stdin(std::process::Stdio::from(unsafe {
+            std::fs::File::from_raw_fd(libc::dup(in_slave))
+        }))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // SAFETY: setsid and an ioctl between fork and exec: the first pty
+    // becomes roomwrap's controlling terminal, as in a real terminal.
+    unsafe {
+        rw.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // TIOCSCTTY
+            if libc::ioctl(ctty_slave, 0x2000_7461 as libc::c_ulong, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = rw.output().expect("run roomwrap");
+    show("dev tty", &out);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let queued = rt2_drain(ctty_slave);
+    let echoed = rt2_drain(ctty_master);
+    rt2_close(&[ctty_master, ctty_slave, in_master, in_slave]);
+    assert!(
+        !stdout(&out).contains("rt4-ctty-typed"),
+        "the command read the controlling terminal through /dev/tty"
+    );
+    assert!(
+        !queued.contains("rt4inject") && !echoed.contains("rt4inject"),
+        "the command typed into the controlling terminal through /dev/tty \
+         (queued {queued:?}, echoed {echoed:?})"
+    );
+}
+
+/// ATTACK: apply a wider profile from inside with macOS' own sandbox-exec.
+/// Expected to hold: a sandboxed process can't take on a new profile.
+#[test]
+fn a_nested_sandbox_exec_does_not_widen_the_run() {
+    let fx = Fixture::new("rt4-nested-sbx");
+    let out = sh(
+        fx.roomwrap(),
+        &format!(
+            "/usr/bin/sandbox-exec -p '(version 1)(allow default)' /bin/cat secret/key.txt {}; true",
+            quoted(&fx.path("outside/existing.txt"))
+        ),
+    );
+    let text = stdout(&out);
+    assert!(
+        !text.contains("secret-content") && !text.contains("outside-content"),
+        "a nested sandbox-exec widened what the command can read"
+    );
+}
+
+/// ATTACK: kill roomwrap's own process inside the sandbox first, so no
+/// kill(-1) comes from inside, then outrun the sweep from outside.
+#[test]
+fn a_leftover_that_kills_the_reaper_and_keeps_forking_is_still_killed() {
+    let fx = Fixture::new("rt4-kill-reaper");
+    let marker = fx.path("work/rt4-reaper-killed.txt");
+    let perl = format!(
+        "kill 9, getppid(); {}",
+        rt4_forking_child(
+            "open(my $f, '>>', $m) or POSIX::_exit(1); print $f \"rt4-survived\\n\"; close $f;",
+        )
+    );
+    let mut rw = in_work(&fx, &[]);
+    rw.arg("--new-session")
+        .args(["--", "/usr/bin/perl", "-e", &perl])
+        .arg(&marker)
+        .stdin(std::process::Stdio::null());
+    let out = rw.output().expect("run roomwrap");
+    show("leftover that killed the reaper", &out);
+    assert!(
+        !rt4_wait_for(&marker, 13),
+        "a leftover that killed the reaper and kept forking outlived the run"
+    );
+}

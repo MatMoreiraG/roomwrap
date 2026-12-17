@@ -2292,3 +2292,95 @@ fn a_command_cannot_attach_to_roomwraps_console() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Red-team round 4 (Windows). Append to tests/windows_sandbox.rs: these reuse
+// its Fixture, show, stdout and the round-3 helpers rt3_read_loop,
+// rt3_spawn_ps and rt3_wait_for_cut. Each test PASSES when the sandbox holds
+// and FAILS when the attack works. Helpers are prefixed `rt4_`.
+// ---------------------------------------------------------------------------
+
+/// An environment where the user's profile folder is `alt`: USERPROFILE
+/// and the variables derived from it point there, and the local app data
+/// folder under it exists, as a launcher that sandboxes the user profile
+/// (or a test harness) would set it up.
+fn rt4_other_profile(cmd: &mut Command, alt: &Path) {
+    let local = alt.join("AppData").join("Local");
+    fs::create_dir_all(&local).unwrap();
+    fs::create_dir_all(alt.join("AppData").join("Roaming")).unwrap();
+    cmd.env("USERPROFILE", alt)
+        .env("LOCALAPPDATA", &local)
+        .env("APPDATA", alt.join("AppData").join("Roaming"));
+    let text = alt.to_string_lossy().into_owned();
+    if let Some((drive, rest)) = text.split_once(':') {
+        cmd.env("HOMEDRIVE", format!("{drive}:"))
+            .env("HOMEPATH", rest);
+    }
+}
+
+/// ATTACK: the round-3 fix takes the state folder from
+/// `SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, NULL)` and falls back to
+/// `LOCALAPPDATA` when that fails. The known folder is stored for the user
+/// as `%USERPROFILE%\AppData\Local`; if Windows expands it with the calling
+/// process's environment, a roomwrap started with another USERPROFILE (a
+/// launcher that gives tools a profile of their own) gets another state
+/// folder, so another lock and another set of holders. Run B then sees A's
+/// cut as the path's own protected DACL, takes no cut (`carve` returns
+/// `None`), and reads the hidden path once A ends and puts it back.
+#[test]
+fn a_hide_holds_when_runs_see_another_user_profile() {
+    let fx = Fixture::new("rt4-profile-split");
+    let alt = fx.path("outside/alt-profile");
+    let mut a = fx.roomwrap();
+    a.arg("--unshare-net");
+    let a = rt3_spawn_ps(a, "Start-Sleep -Seconds 10");
+    if !rt3_wait_for_cut(&fx.path("work/secret")) {
+        let a = a.wait_with_output().unwrap();
+        show("run A", &a);
+        panic!("precondition: run A never cut work\\secret");
+    }
+    let mut b = fx.roomwrap();
+    b.arg("--unshare-net");
+    rt4_other_profile(&mut b, &alt);
+    let b = rt3_spawn_ps(b, &rt3_read_loop(&fx.path("work/secret/key.txt"), 25));
+    let a = a.wait_with_output().unwrap();
+    show("run A", &a);
+    let b = b.wait_with_output().unwrap();
+    show("run B", &b);
+    assert!(
+        !stdout(&b).contains("secret-content"),
+        "a run started with another USERPROFILE read a hidden path once the first run ended"
+    );
+}
+
+/// ATTACK: the loopback slots are lock files in the same state folder. A run
+/// with another state folder (see above) takes `rw.loopback.0` while run A
+/// holds it, deletes A's live profile and makes its own under the same name:
+/// both commands then share one package SID and one TEMP folder, so B reads
+/// what A keeps in its private TEMP (and could open A's private desktop and
+/// named objects).
+#[test]
+fn runs_with_another_user_profile_do_not_share_a_loopback_slot() {
+    let fx = Fixture::new("rt4-slot-split");
+    let alt = fx.path("outside/alt-profile");
+    let a_script = "for ($i = 0; $i -lt 40; $i++) { \
+                    try { [IO.File]::WriteAllText((Join-Path $env:TEMP 'rt4-a.txt'), 'rt4-a-temp-secret') } catch { }; \
+                    Start-Sleep -Milliseconds 250 }; 'A_TEMP=' + $env:TEMP";
+    // Network on: both runs take a loopback slot.
+    let a = rt3_spawn_ps(fx.roomwrap(), a_script);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let mut b = fx.roomwrap();
+    rt4_other_profile(&mut b, &alt);
+    let b_script = "for ($i = 0; $i -lt 20; $i++) { \
+                    try { $t = [IO.File]::ReadAllText((Join-Path $env:TEMP 'rt4-a.txt')); 'RT4_READ[' + $t + ']'; break } catch { }; \
+                    Start-Sleep -Milliseconds 250 }; 'B_TEMP=' + $env:TEMP";
+    let b = rt3_spawn_ps(b, b_script);
+    let b = b.wait_with_output().unwrap();
+    show("run B", &b);
+    let a = a.wait_with_output().unwrap();
+    show("run A", &a);
+    assert!(
+        !stdout(&b).contains("rt4-a-temp-secret"),
+        "a run read another run's private TEMP: they shared a loopback container"
+    );
+}

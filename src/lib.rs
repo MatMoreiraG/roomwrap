@@ -50,6 +50,17 @@ pub use policy::Rule;
 /// Exit status of a sandboxed run, as Windows reports it.
 pub type ExitCode = u32;
 
+/// roomwrap's own first process inside a macOS sandbox, when `args` start
+/// with its flag: runs the command and kills what it leaves behind. Never
+/// returns then. For roomwrap's command line only.
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn reaper_if_asked(args: &[std::ffi::OsString]) {
+    if args.first().is_some_and(|a| a == sys::REAPER_FLAG) {
+        sys::reaper(&args[1..]);
+    }
+}
+
 /// Run `command` confined by `policy` and wait for it to finish.
 ///
 /// The command shares this process's console and standard handles. When it
