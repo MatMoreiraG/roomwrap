@@ -29,6 +29,7 @@ use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::Ordering;
 
@@ -92,10 +93,13 @@ fn readable(fd: libc::c_int) -> bool {
     unsafe { libc::poll(&mut poll, 1, 50) > 0 }
 }
 
-/// Copy what `from` has now into `to`; false at the end or on an error.
-fn copy_once(from: libc::c_int, to: libc::c_int) -> bool {
+/// Copy what `from` has now into `to`; false at the end, on an error, or
+/// when `done` is set while `to` (non-blocking) is full: a process that
+/// holds the pipe and never reads can't keep roomwrap waiting.
+fn copy_once(from: libc::c_int, to: libc::c_int, done: &AtomicBool) -> bool {
     let mut buf = [0u8; 16384];
-    // SAFETY: reading into and writing from our own buffer.
+    // SAFETY: reading into and writing from our own buffer; one pollfd of
+    // ours.
     unsafe {
         let n = libc::read(from, buf.as_mut_ptr().cast(), buf.len());
         if n <= 0 {
@@ -104,10 +108,22 @@ fn copy_once(from: libc::c_int, to: libc::c_int) -> bool {
         let mut sent = 0;
         while sent < n as usize {
             let m = libc::write(to, buf[sent..].as_ptr().cast(), n as usize - sent);
-            if m <= 0 {
+            if m > 0 {
+                sent += m as usize;
+                continue;
+            }
+            if m == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN) {
                 return false;
             }
-            sent += m as usize;
+            if done.load(Ordering::SeqCst) {
+                return false;
+            }
+            let mut poll = libc::pollfd {
+                fd: to,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            libc::poll(&mut poll, 1, 50);
         }
     }
     true
@@ -125,12 +141,21 @@ impl Relays {
     fn input(&mut self) -> io::Result<std::io::PipeReader> {
         use std::os::fd::AsRawFd;
         let (reader, writer) = std::io::pipe()?;
+        // SAFETY: fcntl on our own descriptor.
+        unsafe {
+            let flags = libc::fcntl(writer.as_raw_fd(), libc::F_GETFL);
+            if flags < 0
+                || libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
         let done = self.done.clone();
         self.threads.push(std::thread::spawn(move || {
             while !done.load(Ordering::SeqCst) {
                 if readable(libc::STDIN_FILENO)
                     && !done.load(Ordering::SeqCst)
-                    && !copy_once(libc::STDIN_FILENO, writer.as_raw_fd())
+                    && !copy_once(libc::STDIN_FILENO, writer.as_raw_fd(), &done)
                 {
                     break;
                 }
@@ -158,7 +183,7 @@ impl Relays {
                     break;
                 }
                 let ready = readable(reader.as_raw_fd());
-                if ready && !copy_once(reader.as_raw_fd(), fd) {
+                if ready && !copy_once(reader.as_raw_fd(), fd, &done) {
                     break;
                 }
                 if !ready && until.is_some() {
@@ -357,9 +382,8 @@ fn kill_leftovers(mark: &seatbelt::RunMark, session: Option<libc::pid_t>) {
         let Some(n) = list_pids(&mut pids) else {
             return;
         };
-        // The newest processes first, so the link a chain of forks is on is
-        // checked first.
-        pids[..n].sort_unstable_by(|a, b| b.cmp(a));
+        // The kernel lists the newest processes first, so the link a chain
+        // of forks is on is checked first. (Not by pid: pids wrap.)
         let mut found = false;
         for &pid in &pids[..n] {
             if pid <= 1 || pid == me {
@@ -893,6 +917,21 @@ fn find_program(program: &str, cwd: &Path, env: &[(OsString, OsString)]) -> Resu
 }
 
 pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error> {
+    // With SIGCHLD ignored the kernel reaps the command at once, and its
+    // pid, group and session could go to a process outside the run while
+    // roomwrap still signals them.
+    // SAFETY: reading the current action into our own struct.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut action) != 0
+            || action.sa_sigaction == libc::SIG_IGN
+            || action.sa_flags & libc::SA_NOCLDWAIT != 0
+        {
+            return Err(Error::Setup(
+                "SIGCHLD is ignored in this process: roomwrap has to wait for the command".into(),
+            ));
+        }
+    }
     // The parent to outlive, taken before anything can make roomwrap an
     // orphan.
     // SAFETY: getppid has no preconditions.

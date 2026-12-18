@@ -313,6 +313,13 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
 }
 
 fn main() -> ExitCode {
+    // A caller that ignores SIGCHLD passes that on; roomwrap waits for the
+    // command itself, so it takes the default back.
+    #[cfg(target_os = "macos")]
+    // SAFETY: setting a standard action before any thread starts.
+    unsafe {
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+    }
     let action = match parse(std::env::args().skip(1).collect()) {
         Ok((action, warnings)) => {
             for warning in warnings {

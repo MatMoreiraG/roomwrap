@@ -1336,16 +1336,6 @@ fn a_forking_leftover_cannot_read_the_terminal_after_the_run() {
     );
 }
 
-/// ATTACK: `/dev/tty`. The fixed part of the profile allows read, write and
-/// ioctl on `/dev/tty`, which opens the process's controlling terminal
-/// whatever its name. When roomwrap's input is a terminal (so the command
-/// keeps roomwrap's session) but not roomwrap's controlling terminal, as
-/// when a tool hands the agent a pty of its own without making it the
-/// controlling terminal, the command reaches the user's real terminal: it
-/// reads what is typed there and pushes keys into it (TIOCSTI, allowed on
-/// one's controlling terminal), which the user's shell runs outside the
-/// sandbox. README: "The command may read only the terminal its input is
-/// on", and per-tty rules keep a terminal it may not read write-only.
 /// A chain of forks in C, each link in a new session of its own: fast
 /// links, out of reach of the run's session and of any one process group.
 const RT5_SETSID_CHAIN: &str = r#"
@@ -1405,6 +1395,16 @@ fn a_chain_of_new_sessions_is_still_killed() {
     );
 }
 
+/// ATTACK: `/dev/tty`. The fixed part of the profile allows read, write and
+/// ioctl on `/dev/tty`, which opens the process's controlling terminal
+/// whatever its name. When roomwrap's input is a terminal (so the command
+/// keeps roomwrap's session) but not roomwrap's controlling terminal, as
+/// when a tool hands the agent a pty of its own without making it the
+/// controlling terminal, the command reaches the user's real terminal: it
+/// reads what is typed there and pushes keys into it (TIOCSTI, allowed on
+/// one's controlling terminal), which the user's shell runs outside the
+/// sandbox. README: "The command may read only the terminal its input is
+/// on", and per-tty rules keep a terminal it may not read write-only.
 #[test]
 fn the_controlling_terminal_is_not_reachable_through_dev_tty() {
     use std::os::fd::FromRawFd;
