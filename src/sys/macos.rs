@@ -238,10 +238,9 @@ const SANDBOX_FILTER_NONE: libc::c_int = 0;
 const SANDBOX_FILTER_PATH: libc::c_int = 1;
 const SANDBOX_CHECK_NO_REPORT: libc::c_int = 0x4000_0000;
 
-/// How many of the mark's checks a process passes before it is stopped
-/// while the rest are checked. Few, so a process that lives microseconds
-/// is caught: another run's process, its pattern random too, passes them
-/// once in 64 and is stopped for the moment the rest take, then let go.
+/// How many of the mark's checks rule most processes out before the rest
+/// are checked: another run's process, its pattern random too, passes them
+/// once in 64.
 const QUICK_CHECKS: usize = 6;
 
 /// Whether `pid` runs under this run's profile (see `seatbelt::RunMark`).
@@ -316,6 +315,10 @@ fn kill_leftovers(mark: &seatbelt::RunMark, session: Option<libc::pid_t>) {
         };
         checks.push((c, allowed));
     }
+    // The first pair is the same in every run (see `run_mark`): it rules
+    // nothing out, so it goes last.
+    let fixed = checks.len().min(2);
+    checks.rotate_left(fixed);
     // SAFETY: getpid and getsid(0) have no preconditions.
     let (me, my_session) = unsafe { (libc::getpid(), libc::getsid(0)) };
     let mut pids: Vec<libc::pid_t> = vec![0; 8192];
@@ -355,9 +358,7 @@ fn kill_leftovers(mark: &seatbelt::RunMark, session: Option<libc::pid_t>) {
             return;
         };
         // The newest processes first, so the link a chain of forks is on is
-        // checked first. Each one found is stopped at once, so it can't
-        // fork while the rest of the mark is checked, then killed with
-        // what it forked.
+        // checked first.
         pids[..n].sort_unstable_by(|a, b| b.cmp(a));
         let mut found = false;
         for &pid in &pids[..n] {
@@ -370,19 +371,17 @@ fn kill_leftovers(mark: &seatbelt::RunMark, session: Option<libc::pid_t>) {
                 found = true;
                 continue;
             }
-            if !in_run(pid, quick) {
+            // Nothing is done to a process until the whole mark is checked:
+            // another run's process is never stopped or signalled.
+            if !in_run(pid, quick) || !in_run(pid, &checks) {
                 continue;
             }
-            let was_stopped = stopped(pid);
-            // SAFETY: a process that passed the first checks of the mark.
+            // Ours: stopped, so it can't fork while what it forked already
+            // is found, then killed with all of it.
+            // SAFETY: a process of this run.
             unsafe { libc::kill(pid, libc::SIGSTOP) };
-            if in_run(pid, &checks) {
-                kill_tree(pid, my_session, 0);
-                found = true;
-            } else if !was_stopped {
-                // SAFETY: the same process, which we stopped.
-                unsafe { libc::kill(pid, libc::SIGCONT) };
-            }
+            kill_tree(pid, my_session, 0);
+            found = true;
         }
         if found {
             quiet = 0;
@@ -415,17 +414,6 @@ fn kill_tree(pid: libc::pid_t, my_session: libc::pid_t, depth: usize) {
         }
     }
     kill_with_group(pid, my_session);
-}
-
-/// Whether `pid` is stopped already.
-fn stopped(pid: libc::pid_t) -> bool {
-    // SAFETY: proc_pidinfo fills our own, correctly sized buffer.
-    unsafe {
-        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) == size
-            && info.pbi_status == libc::SSTOP
-    }
 }
 
 /// Waits for `pid` to end, leaving it to be reaped later.
