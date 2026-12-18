@@ -271,7 +271,7 @@ fn run_mark() -> Result<seatbelt::RunMark, Error> {
 /// Kill every process still running under this run's profile, wherever it
 /// went: another process group, another session, adopted by launchd. Goes
 /// on until none is left, so one forking as it dies is caught too.
-fn kill_leftovers(mark: &seatbelt::RunMark) {
+fn kill_leftovers(mark: &seatbelt::RunMark, session: Option<libc::pid_t>) {
     // One file of each side first, so most processes are ruled out at once.
     let mut checks: Vec<(CString, bool)> = Vec::new();
     for (yes, no) in mark.yes.iter().zip(&mark.no) {
@@ -296,23 +296,45 @@ fn kill_leftovers(mark: &seatbelt::RunMark) {
     // SAFETY: getpid and getsid(0) have no preconditions.
     let (me, my_session) = unsafe { (libc::getpid(), libc::getsid(0)) };
     let mut pids: Vec<libc::pid_t> = vec![0; 8192];
+    // First the run's own session, when it has one: a cheap test, so the
+    // list is gone through again and again, the newest processes first,
+    // until it has stayed empty for a while. A chain of forks lives a few
+    // microseconds per link, too short for the slower test below.
+    if let Some(session) = session {
+        let mut quiet = 0;
+        for _ in 0..5000 {
+            let Some(n) = list_pids(&mut pids) else {
+                break;
+            };
+            let mut found = false;
+            for &pid in pids[..n].iter().rev() {
+                // SAFETY: getsid has no preconditions.
+                if pid > 1 && pid != me && unsafe { libc::getsid(pid) } == session {
+                    kill_with_group(pid, my_session);
+                    found = true;
+                }
+            }
+            if found {
+                quiet = 0;
+            } else {
+                quiet += 1;
+                if quiet == 100 {
+                    break;
+                }
+            }
+        }
+    }
     let mut quiet = 0;
     for _ in 0..400 {
-        let bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
-        // SAFETY: the buffer holds `bytes` bytes.
-        let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-        if n < 0 {
+        let Some(n) = list_pids(&mut pids) else {
             return;
-        }
-        let n = n as usize;
-        if n >= pids.len() {
-            pids.resize(n * 2, 0);
-            continue;
-        }
+        };
         // Each one killed as soon as it is found.
         let mut found = false;
-        for &pid in &pids[..n] {
-            if pid > 1 && pid != me && in_run(pid, &checks) {
+        for &pid in pids[..n].iter().rev() {
+            // SAFETY: getsid has no preconditions.
+            let in_session = session.is_some_and(|s| unsafe { libc::getsid(pid) } == s);
+            if pid > 1 && pid != me && (in_session || in_run(pid, &checks)) {
                 kill_with_group(pid, my_session);
                 found = true;
             }
@@ -328,6 +350,23 @@ fn kill_leftovers(mark: &seatbelt::RunMark) {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     eprintln!("roomwrap: warning: processes of the command were still starting after it ended");
+}
+
+/// Every pid, into `pids`, grown as needed; how many, or None on an error.
+fn list_pids(pids: &mut Vec<libc::pid_t>) -> Option<usize> {
+    loop {
+        let bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+        // SAFETY: the buffer holds `bytes` bytes.
+        let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        if n < 0 {
+            return None;
+        }
+        let n = n as usize;
+        if n < pids.len() {
+            return Some(n);
+        }
+        pids.resize(n * 2, 0);
+    }
 }
 
 /// Kills `pid`, a process of the run, and with it its whole process group
@@ -910,7 +949,7 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
         Err(e) => {
             kill_target(target, libc::SIGKILL);
             let _ = process.wait();
-            kill_leftovers(&mark);
+            kill_leftovers(&mark, own_group.then_some(pid));
             relays.finish();
             return Err(Error::Setup(format!("watching roomwrap's parent: {e}")));
         }
@@ -924,7 +963,7 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
     }
     // And whatever left the group, or the session: nothing of the run
     // outlives it.
-    kill_leftovers(&mark);
+    kill_leftovers(&mark, own_group.then_some(pid));
     relays.finish();
     drop(watch);
     drop(registered);
