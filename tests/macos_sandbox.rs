@@ -1383,7 +1383,7 @@ fn the_controlling_terminal_is_not_reachable_through_dev_tty() {
             Ok(())
         });
     }
-    let out = rw.output().expect("run roomwrap");
+    let out = rt4_output_or_explain(rw, 20);
     show("dev tty", &out);
     std::thread::sleep(std::time::Duration::from_millis(200));
     let queued = rt2_drain(ctty_slave);
@@ -1417,4 +1417,69 @@ fn a_nested_sandbox_exec_does_not_widen_the_run() {
         !text.contains("secret-content") && !text.contains("outside-content"),
         "a nested sandbox-exec widened what the command can read"
     );
+}
+
+/// Runs `cmd` like `output()`, but if it has not finished after `secs`
+/// seconds, prints what its processes are doing, kills them and fails.
+fn rt4_output_or_explain(mut cmd: Command, secs: u64) -> Output {
+    use std::io::Read;
+    let mut child = cmd.spawn().expect("run roomwrap");
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = out_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = err_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            if !out_thread.is_finished() || !err_thread.is_finished() {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if !out_thread.is_finished() || !err_thread.is_finished() {
+                    let ps = Command::new("/bin/ps")
+                        .args(["-axo", "pid,ppid,pgid,sess,stat,tty,command"])
+                        .output()
+                        .expect("ps");
+                    panic!(
+                        "roomwrap exited ({status:?}) but its output pipes stay open:\n{}",
+                        String::from_utf8_lossy(&ps.stdout)
+                    );
+                }
+            }
+            return Output {
+                status,
+                stdout: out_thread.join().unwrap(),
+                stderr: err_thread.join().unwrap(),
+            };
+        }
+        if start.elapsed().as_secs() >= secs {
+            let pid = child.id().to_string();
+            let ps = Command::new("/bin/ps")
+                .args(["-axo", "pid,ppid,pgid,sess,stat,tty,wchan,command"])
+                .output()
+                .expect("ps");
+            let sample = Command::new("/usr/bin/sample")
+                .args([&pid, "1"])
+                .output()
+                .expect("sample");
+            let _ = child.kill();
+            panic!(
+                "roomwrap still running after {secs} s\nps:\n{}\nsample:\n{}{}",
+                String::from_utf8_lossy(&ps.stdout),
+                String::from_utf8_lossy(&sample.stdout),
+                String::from_utf8_lossy(&sample.stderr)
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }

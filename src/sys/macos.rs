@@ -293,8 +293,8 @@ fn kill_leftovers(mark: &seatbelt::RunMark) {
         };
         checks.push((c, allowed));
     }
-    // SAFETY: getpid has no preconditions.
-    let me = unsafe { libc::getpid() };
+    // SAFETY: getpid and getsid(0) have no preconditions.
+    let (me, my_session) = unsafe { (libc::getpid(), libc::getsid(0)) };
     let mut pids: Vec<libc::pid_t> = vec![0; 8192];
     let mut quiet = 0;
     for _ in 0..400 {
@@ -313,8 +313,7 @@ fn kill_leftovers(mark: &seatbelt::RunMark) {
         let mut found = false;
         for &pid in &pids[..n] {
             if pid > 1 && pid != me && in_run(pid, &checks) {
-                // SAFETY: a process of this run.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
+                kill_with_group(pid, my_session);
                 found = true;
             }
         }
@@ -329,6 +328,25 @@ fn kill_leftovers(mark: &seatbelt::RunMark) {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     eprintln!("roomwrap: warning: processes of the command were still starting after it ended");
+}
+
+/// Kills `pid`, a process of the run, and with it its whole process group
+/// when that group is in a session other than roomwrap's. Only processes of
+/// the run can make such a session or join a group in it, so the group is the
+/// run's, and one `killpg` also takes the children a process forks while the
+/// sweep looks, which one at a time it would miss. A group in roomwrap's own
+/// session is left to the one kill: a command there can join the caller's
+/// group, so killing that group could kill the caller.
+fn kill_with_group(pid: libc::pid_t, my_session: libc::pid_t) {
+    // SAFETY: plain syscalls on a process of this run.
+    unsafe {
+        let session = libc::getsid(pid);
+        let group = libc::getpgid(pid);
+        if session > 1 && my_session > 0 && session != my_session && group > 1 {
+            libc::killpg(group, libc::SIGKILL);
+        }
+        libc::kill(pid, libc::SIGKILL);
+    }
 }
 
 /// macOS' own tool that applies a profile and runs a command under it.
