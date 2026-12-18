@@ -239,9 +239,10 @@ const SANDBOX_FILTER_PATH: libc::c_int = 1;
 const SANDBOX_CHECK_NO_REPORT: libc::c_int = 0x4000_0000;
 
 /// How many of the mark's checks a process passes before it is stopped
-/// while the rest are checked: enough that another run's pattern, random
-/// too, matches them about once in 65,000 runs.
-const QUICK_CHECKS: usize = 16;
+/// while the rest are checked. Few, so a process that lives microseconds
+/// is caught: another run's process, its pattern random too, passes them
+/// once in 64 and is stopped for the moment the rest take, then let go.
+const QUICK_CHECKS: usize = 6;
 
 /// Whether `pid` runs under this run's profile (see `seatbelt::RunMark`).
 fn in_run(pid: libc::pid_t, mark: &[(CString, bool)]) -> bool {
@@ -353,10 +354,11 @@ fn kill_leftovers(mark: &seatbelt::RunMark, session: Option<libc::pid_t>) {
         let Some(n) = list_pids(&mut pids) else {
             return;
         };
-        // The kernel lists the newest processes first, so the link a chain
-        // of forks is on is checked first. Each one found is stopped at
-        // once, so it can't fork while the rest of the mark is checked,
-        // then killed.
+        // The newest processes first, so the link a chain of forks is on is
+        // checked first. Each one found is stopped at once, so it can't
+        // fork while the rest of the mark is checked, then killed with
+        // what it forked.
+        pids[..n].sort_unstable_by(|a, b| b.cmp(a));
         let mut found = false;
         for &pid in &pids[..n] {
             if pid <= 1 || pid == me {
@@ -375,7 +377,7 @@ fn kill_leftovers(mark: &seatbelt::RunMark, session: Option<libc::pid_t>) {
             // SAFETY: a process that passed the first checks of the mark.
             unsafe { libc::kill(pid, libc::SIGSTOP) };
             if in_run(pid, &checks) {
-                kill_with_group(pid, my_session);
+                kill_tree(pid, my_session, 0);
                 found = true;
             } else if !was_stopped {
                 // SAFETY: the same process, which we stopped.
@@ -384,15 +386,35 @@ fn kill_leftovers(mark: &seatbelt::RunMark, session: Option<libc::pid_t>) {
         }
         if found {
             quiet = 0;
-        } else {
-            quiet += 1;
-            if quiet == 3 {
-                return;
-            }
+            continue;
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        quiet += 1;
+        if quiet == 10 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
     eprintln!("roomwrap: warning: processes of the command were still starting after it ended");
+}
+
+/// Kills `pid`, a stopped process of the run, and every process under it:
+/// its children are in the run's sandbox too, and while it is stopped they
+/// stay its children, so a link that forked before it stopped is found.
+fn kill_tree(pid: libc::pid_t, my_session: libc::pid_t, depth: usize) {
+    if depth < 64 {
+        let mut children: Vec<libc::pid_t> = vec![0; 256];
+        let bytes = (children.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+        // SAFETY: the buffer holds `bytes` bytes.
+        let n = unsafe { libc::proc_listchildpids(pid, children.as_mut_ptr().cast(), bytes) };
+        for &child in &children[..(n.max(0) as usize).min(children.len())] {
+            if child > 1 {
+                // SAFETY: a child of a process of the run.
+                unsafe { libc::kill(child, libc::SIGSTOP) };
+                kill_tree(child, my_session, depth + 1);
+            }
+        }
+    }
+    kill_with_group(pid, my_session);
 }
 
 /// Whether `pid` is stopped already.
