@@ -17,17 +17,18 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Cheap checks on Linux, including a type-check of the Windows backend.
+  # Cheap checks on Linux, including type-checks of the Windows and macOS backends.
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: rustup component add rustfmt clippy && rustup target add x86_64-pc-windows-msvc
+      - run: rustup component add rustfmt clippy && rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+      - run: cargo clippy --all-targets --target aarch64-apple-darwin -- -D warnings
       - run: cargo test
 
   # The real check: build roomwrap.exe and run the end-to-end sandbox tests.
@@ -43,4 +44,29 @@ jobs:
         with:
           name: roomwrap-x86_64-pc-windows-msvc
           path: target/release/roomwrap.exe
+          retention-days: 14
+
+  # The same for macOS: build roomwrap and run the end-to-end Seatbelt tests.
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -- --nocapture
+      - name: Sandbox denials (on failure)
+        if: failure()
+        run: |
+          set +e
+          cargo build
+          target/debug/roomwrap -- /bin/echo probe; echo "exit $?"
+          sleep 2
+          log show --last 10m --style compact --predicate 'eventMessage CONTAINS "Sandbox:"' | grep -v -E 'Sandbox: [A-Za-z]+d\(' | tail -150
+          ls -t ~/Library/Logs/DiagnosticReports | head -3
+          f=$(ls -t ~/Library/Logs/DiagnosticReports/*.ips 2>/dev/null | head -1); [ -n "$f" ] && head -c 4000 "$f"
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: roomwrap-aarch64-apple-darwin
+          path: target/release/roomwrap
           retention-days: 14

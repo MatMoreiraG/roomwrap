@@ -5,29 +5,40 @@
 //! Start the command in its app container, inside a job object that kills
 //! the whole process tree when the run ends, and wait for it.
 
+use std::ffi::OsString;
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::path::PathBuf;
 
 use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::Foundation::GetHandleInformation;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Foundation::SetHandleInformation;
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::Storage::FileSystem::FILE_TYPE_CHAR;
+use windows_sys::Win32::Storage::FileSystem::GetFileType;
 use windows_sys::Win32::System::Console::CTRL_BREAK_EVENT;
 use windows_sys::Win32::System::Console::CTRL_C_EVENT;
+use windows_sys::Win32::System::Console::GetConsoleMode;
 use windows_sys::Win32::System::Console::GetStdHandle;
 use windows_sys::Win32::System::Console::STD_ERROR_HANDLE;
 use windows_sys::Win32::System::Console::STD_INPUT_HANDLE;
 use windows_sys::Win32::System::Console::STD_OUTPUT_HANDLE;
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::JobObjects::CreateJobObjectW;
 use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
 use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 use windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
 use windows_sys::Win32::System::JobObjects::JobObjectExtendedLimitInformation;
 use windows_sys::Win32::System::JobObjects::SetInformationJobObject;
+use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT;
 use windows_sys::Win32::System::Threading::CreateProcessW;
 use windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT;
@@ -91,18 +102,15 @@ fn create_kill_on_close_job() -> Result<OwnedHandle, Error> {
 }
 
 /// UTF-16 environment block, sorted case-insensitively as Windows expects.
-fn environment_block(env: &[(String, String)]) -> Vec<u16> {
-    let mut entries: Vec<&(String, String)> = env.iter().collect();
-    entries.sort_by(|a, b| {
-        a.0.to_uppercase()
-            .cmp(&b.0.to_uppercase())
-            .then(a.0.cmp(&b.0))
-    });
+fn environment_block(env: &[(OsString, OsString)]) -> Vec<u16> {
+    let upper = |k: &OsString| k.to_string_lossy().to_uppercase();
+    let mut entries: Vec<&(OsString, OsString)> = env.iter().collect();
+    entries.sort_by(|a, b| upper(&a.0).cmp(&upper(&b.0)).then(a.0.cmp(&b.0)));
     let mut block = Vec::new();
     for (key, value) in entries {
-        let mut entry = to_wide(format!("{key}={value}"));
-        entry.pop();
-        block.extend_from_slice(&entry);
+        block.extend(key.encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
         block.push(0);
     }
     if block.is_empty() {
@@ -114,23 +122,246 @@ fn environment_block(env: &[(String, String)]) -> Vec<u16> {
 
 /// While the command runs, Ctrl+C and Ctrl+Break reach it through the shared
 /// console; roomwrap ignores them and waits for the command to exit.
+/// A command on a console of its own gets no Ctrl+C from the terminal, so
+/// roomwrap stops it instead, as bubblewrap's command goes when bwrap is
+/// interrupted.
 unsafe extern "system" fn ignore_interrupts(ctrl_type: u32) -> BOOL {
-    BOOL::from(ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT)
+    let interrupt = ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT;
+    if interrupt {
+        let jobs = OWN_CONSOLE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        for job in jobs.iter() {
+            // STATUS_CONTROL_C_EXIT, what a console program interrupted by
+            // Ctrl+C exits with.
+            unsafe { TerminateJobObject(*job as HANDLE, 0xC000_013A) };
+        }
+    }
+    BOOL::from(interrupt)
 }
 
-/// The standard handles to pass on, made inheritable. Missing or invalid
-/// ones are left out.
-fn inheritable_std_handles() -> [HANDLE; 3] {
-    [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|which| {
-        let handle = unsafe { GetStdHandle(which) };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return std::ptr::null_mut();
+/// The jobs of the commands running on a console of their own.
+static OWN_CONSOLE_JOBS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Listed in `OWN_CONSOLE_JOBS` until dropped.
+struct Interruptible(usize);
+
+impl Interruptible {
+    fn new(job: HANDLE) -> Self {
+        let job = job as usize;
+        OWN_CONSOLE_JOBS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(job);
+        Self(job)
+    }
+}
+
+impl Drop for Interruptible {
+    fn drop(&mut self) {
+        let mut jobs = OWN_CONSOLE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = jobs.iter().position(|j| *j == self.0) {
+            jobs.remove(i);
         }
-        if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
-            return std::ptr::null_mut();
+    }
+}
+
+/// The standard handles to pass on, made inheritable for the call that
+/// starts the command; dropping this puts back how they were, so no other
+/// child of this process inherits them. Missing or invalid ones are left out.
+struct StdHandles {
+    handles: [HANDLE; 3],
+    before: Vec<(HANDLE, u32)>,
+}
+
+impl StdHandles {
+    fn take() -> Self {
+        let mut before = Vec::new();
+        let handles = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|which| {
+            let handle = unsafe { GetStdHandle(which) };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return std::ptr::null_mut();
+            }
+            let mut flags = 0u32;
+            if unsafe { GetHandleInformation(handle, &mut flags) } == 0 {
+                return std::ptr::null_mut();
+            }
+            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
+                == 0
+            {
+                return std::ptr::null_mut();
+            }
+            if !before.iter().any(|(h, _)| *h == handle) {
+                before.push((handle, flags & HANDLE_FLAG_INHERIT));
+            }
+            handle
+        });
+        Self { handles, before }
+    }
+}
+
+impl Drop for StdHandles {
+    fn drop(&mut self) {
+        for (handle, flags) in &self.before {
+            unsafe { SetHandleInformation(*handle, HANDLE_FLAG_INHERIT, *flags) };
         }
-        handle
-    })
+    }
+}
+
+fn is_console(handle: HANDLE) -> bool {
+    let mut mode = 0u32;
+    !handle.is_null() && unsafe { GetConsoleMode(handle, &mut mode) } != 0
+}
+
+/// A console handle, or one that may be: a console output handle opened for
+/// writing only fails `GetConsoleMode`, but is a character device too.
+fn may_be_console(handle: HANDLE) -> bool {
+    is_console(handle)
+        || (!handle.is_null()
+            && handle != INVALID_HANDLE_VALUE
+            && unsafe { GetFileType(handle) } == FILE_TYPE_CHAR)
+}
+
+/// Pipes standing in for console handles, and the threads that copy
+/// between them and roomwrap's own standard handles.
+#[derive(Default)]
+struct Relays {
+    /// The command's ends, closed in roomwrap once the command has them.
+    child_ends: Vec<OwnedHandle>,
+    output: Vec<std::thread::JoinHandle<()>>,
+    input: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Relays {
+    /// A pipe standing in for `handle`, roomwrap's standard handle `which`
+    /// (0 input, 1 output, 2 error); returns the command's end. Bytes pass
+    /// as they are, with no change of encoding, as if the command had the
+    /// handle itself.
+    fn add(&mut self, which: usize, handle: HANDLE) -> std::io::Result<HANDLE> {
+        use std::io::Read;
+        use std::io::Write;
+        use std::os::windows::io::FromRawHandle;
+
+        let (mut read, mut write): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
+        if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let (ours, theirs) = if which == 0 {
+            (write, read)
+        } else {
+            (read, write)
+        };
+        self.child_ends.push(OwnedHandle(theirs));
+        if unsafe { SetHandleInformation(theirs, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+            unsafe { CloseHandle(ours) };
+            return Err(std::io::Error::last_os_error());
+        }
+        let pipe = unsafe { std::fs::File::from_raw_handle(ours as _) };
+        // roomwrap's own handle, borrowed: never closed here.
+        let std =
+            std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle as _) });
+        let copy = |mut from: &std::fs::File, mut to: &std::fs::File| {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = from.read(&mut buf) {
+                if n == 0 || to.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+        };
+        let thread = std::thread::spawn(move || {
+            if which == 0 {
+                copy(&std, &pipe);
+            } else {
+                copy(&pipe, &std);
+            }
+        });
+        if which == 0 {
+            self.input = Some(thread);
+        } else {
+            self.output.push(thread);
+        }
+        Ok(theirs)
+    }
+
+    /// The command has its ends: close roomwrap's copies, so the output
+    /// pipes end when the command's side closes.
+    fn started(&mut self) {
+        self.child_ends.clear();
+    }
+
+    /// Wait for what the command wrote to be passed on, and stop reading
+    /// roomwrap's input, so nothing typed after the run is taken.
+    fn finish(self) {
+        for thread in self.output {
+            let _ = thread.join();
+        }
+        if let Some(input) = self.input {
+            use std::os::windows::io::AsRawHandle;
+            for _ in 0..100 {
+                if input.is_finished() {
+                    let _ = input.join();
+                    return;
+                }
+                unsafe { CancelSynchronousIo(input.as_raw_handle() as HANDLE) };
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // Still waiting on a read that can't be cancelled: left behind,
+            // it ends with roomwrap.
+        }
+    }
+}
+
+/// The variable `name` of `env`, the way Windows looks names up.
+fn env_var(env: &[(OsString, OsString)], name: &str) -> Option<String> {
+    env.iter()
+        .rev()
+        .find(|(k, _)| crate::policy::same_var(k, name.as_ref()))
+        .map(|(_, v)| v.to_string_lossy().into_owned())
+}
+
+/// The program `argv[0]` names. A bare name is looked up in the command's
+/// `PATH` (roomwrap's own when the command has none) and then Windows' own
+/// folders, never in the working folder or roomwrap's folder, where Windows
+/// would look first and where a file planted by an earlier run could stand
+/// in for the program. A path is taken from the working folder.
+fn resolve_program(
+    program: &str,
+    cwd: &Path,
+    env: &[(OsString, OsString)],
+) -> Result<PathBuf, String> {
+    let given = Path::new(program);
+    let exts: Vec<String> = if given.extension().is_some() {
+        vec![String::new()]
+    } else {
+        env_var(env, "PATHEXT")
+            .or_else(|| std::env::var("PATHEXT").ok())
+            .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string())
+            .split(';')
+            .filter(|e| !e.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let dirs: Vec<PathBuf> = if program.contains(['\\', '/', ':']) {
+        vec![cwd.to_path_buf()]
+    } else {
+        let path = env_var(env, "PATH")
+            .or_else(|| std::env::var("PATH").ok())
+            .unwrap_or_default();
+        let windows = super::system_root();
+        path.split(';')
+            .filter(|d| !d.trim().is_empty())
+            .map(|d| PathBuf::from(d.trim().trim_matches('"')))
+            .filter(|d| d.is_absolute())
+            .chain([windows.join("System32"), windows])
+            .collect()
+    };
+    for dir in dirs {
+        for ext in &exts {
+            let candidate = dir.join(format!("{program}{ext}"));
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(format!("{program}: not found"))
 }
 
 /// Run `argv` in the app container `container` with `capabilities` and
@@ -144,12 +375,31 @@ pub(crate) unsafe fn run_in_container(
     capabilities: &[*mut c_void],
     argv: &[String],
     cwd: &Path,
-    env: &[(String, String)],
+    env: &[(OsString, OsString)],
     desktop: Option<*mut u16>,
+    new_session: bool,
 ) -> Result<u32, Error> {
     let job = create_kill_on_close_job()?;
 
-    let std_handles = inheritable_std_handles();
+    let std = StdHandles::take();
+    let mut std_handles = std.handles;
+    // A command attached to roomwrap's console could read what the console
+    // showed, type into it, and send Ctrl+Break to every process on it. It
+    // gets a hidden console of its own whenever none of its standard
+    // handles is a console, and with --new-session always: then any console
+    // handle is swapped for a pipe that roomwrap relays.
+    let consoles = std_handles.map(is_console);
+    let own_console = new_session || !consoles.iter().any(|c| *c);
+    let mut relays = Relays::default();
+    if new_session {
+        for (i, handle) in std_handles.iter_mut().enumerate() {
+            if may_be_console(*handle) {
+                *handle = relays
+                    .add(i, *handle)
+                    .map_err(|e| Error::Setup(format!("relay: {e}")))?;
+            }
+        }
+    }
     let mut inherited: Vec<HANDLE> = Vec::new();
     for handle in std_handles {
         if !handle.is_null() && !inherited.contains(&handle) {
@@ -185,8 +435,18 @@ pub(crate) unsafe fn run_in_container(
         si.StartupInfo.lpDesktop = desktop;
     }
 
-    let command_line = argv_to_command_line(argv);
+    let program = resolve_program(&argv[0], cwd, env).map_err(Error::Spawn)?;
+    let mut argv = argv.to_vec();
+    argv[0] = program.to_string_lossy().into_owned();
+    let command_line = argv_to_command_line(&argv).map_err(Error::Spawn)?;
     let mut command_line_w = to_wide(&command_line);
+    // Name the program outright where Windows allows it; a script goes by
+    // its full path on the command line.
+    let is_binary = program
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com"));
+    let program_w = to_wide(&program);
     let env_block = environment_block(env);
     let cwd_w = to_wide(cwd);
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
@@ -196,12 +456,18 @@ pub(crate) unsafe fn run_in_container(
     }
     let ok = unsafe {
         CreateProcessW(
-            std::ptr::null(),
+            if is_binary {
+                program_w.as_ptr()
+            } else {
+                std::ptr::null()
+            },
             command_line_w.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
             BOOL::from(inherit_handles),
-            CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+            CREATE_UNICODE_ENVIRONMENT
+                | EXTENDED_STARTUPINFO_PRESENT
+                | if own_console { CREATE_NO_WINDOW } else { 0 },
             env_block.as_ptr() as *const c_void,
             cwd_w.as_ptr(),
             &si.StartupInfo,
@@ -215,6 +481,9 @@ pub(crate) unsafe fn run_in_container(
         }
         return Err(Error::Spawn(format!("{}: {err}", argv[0])));
     }
+    drop(std);
+    relays.started();
+    let interruptible = own_console.then(|| Interruptible::new(job.0));
     let process = OwnedHandle(pi.hProcess);
     drop(OwnedHandle(pi.hThread));
 
@@ -231,8 +500,11 @@ pub(crate) unsafe fn run_in_container(
             last_error()
         )));
     }
-    // Dropping `job` kills anything the command left running.
+    // Dropping `job` kills anything the command left running, which also
+    // closes what is left of the output pipes.
+    drop(interruptible);
     drop(job);
+    relays.finish();
     Ok(code)
 }
 
@@ -242,10 +514,7 @@ mod tests {
 
     #[test]
     fn environment_block_is_sorted_and_double_terminated() {
-        let env = vec![
-            ("b".to_string(), "2".to_string()),
-            ("A".to_string(), "1".to_string()),
-        ];
+        let env = vec![("b".into(), "2".into()), ("A".into(), "1".into())];
         let block = environment_block(&env);
         let text = String::from_utf16(&block).unwrap();
         assert_eq!(text, "A=1\0b=2\0\0");

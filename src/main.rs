@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The `roomwrap` command line. It takes bubblewrap's options, with Windows
+//! The `roomwrap` command line. It takes bubblewrap's options, with native
 //! paths, so a `bwrap` command line moves over with as few changes as
 //! possible. The README lists what each bubblewrap option does here.
 
@@ -20,23 +20,35 @@ use roomwrap::Policy;
 /// from the command's exit code.
 const ROOMWRAP_FAILURE: u8 = 125;
 
-const USAGE: &str = "\
-usage: roomwrap [OPTIONS...] [--] COMMAND [ARGS...]
-
+#[cfg(not(target_os = "macos"))]
+const INTRO: &str = "\
 Run COMMAND in a fresh Windows app container. Like a new bwrap sandbox, it
 starts with access to none of your files (Windows itself stays readable)
 and uses only what the options below give it. TEMP and TMP point to the
 container's own folder, deleted after the run, its windows go to a desktop
 of its own, and everything the command starts is killed when it exits. No
-administrator rights needed.
+administrator rights needed.";
 
-bubblewrap options (SRC and DEST must be the same path; Windows can't remap):
+#[cfg(target_os = "macos")]
+const INTRO: &str = "\
+Run COMMAND under a Seatbelt profile made for the run. Like a new bwrap
+sandbox, it starts with access to none of your files (macOS' own folders
+stay readable) and uses only what the options below give it. TMPDIR, TMP
+and TEMP point to a folder of the run's own, deleted after the run. No
+administrator rights needed.";
+
+fn usage() -> String {
+    format!("usage: roomwrap [OPTIONS...] [--] COMMAND [ARGS...]\n\n{INTRO}\n\n{OPTIONS}")
+}
+
+const OPTIONS: &str = "\
+bubblewrap options (SRC and DEST must be the same path; there is no remapping):
   --bind SRC DEST          read and write SRC
   --bind-try SRC DEST      same, skipped if SRC does not exist
   --dev-bind[-try] SRC DEST   same as --bind
   --ro-bind SRC DEST       read SRC
   --ro-bind-try SRC DEST   same, skipped if SRC does not exist
-  --remount-ro DEST        make DEST read-only
+  --remount-ro DEST        make a writable DEST read-only
   --tmpfs DEST             make DEST inaccessible (its contents are hidden)
   --unshare-net            no network access
   --share-net              network access (default; undoes --unshare-net)
@@ -53,13 +65,18 @@ bubblewrap options (SRC and DEST must be the same path; Windows can't remap):
 roomwrap options:
   --hide PATH              same as --tmpfs PATH
   --share-desktop          use your desktop: COMMAND's windows show up, and it
-                           can see your windows and use your clipboard
-  --profile NAME           app container and grants to use (default: default)
-  --revoke                 with the same path options and no COMMAND: remove
-                           the ACL entries runs left on those paths, then exit
-  --allow-loopback         alone, as an administrator, once (an installer
-                           does it): let runs with network reach localhost
-  --disallow-loopback      alone, as an administrator: undo --allow-loopback
+                           can see your windows and use your clipboard (on
+                           macOS: every system service)
+  --profile NAME           Windows: app container and grants to use
+                           (default: default)
+  --revoke                 Windows: with the same path options and no
+                           COMMAND, remove the ACL entries runs left on those
+                           paths, then exit
+  --allow-loopback         Windows: alone, as an administrator, once (an
+                           installer does it): let runs with network reach
+                           localhost. Nothing to do on macOS
+  --disallow-loopback      Windows: alone, as an administrator: undo
+                           --allow-loopback
   -h, --help               show this help
   --version                show the version
 
@@ -79,7 +96,7 @@ enum Action {
 enum Fallback {
     /// Accept it silently: the app container already gives the same effect.
     Covered,
-    /// Accept it and warn on stderr: the effect is missing on Windows.
+    /// Accept it and warn on stderr: the effect is missing here.
     Warn(&'static str),
     /// Refuse to run: ignoring it could change what the command can touch.
     Refuse(&'static str),
@@ -95,20 +112,19 @@ fn fallback(flag: &str) -> Option<(usize, Fallback)> {
         "--cap-drop" => (1, Covered),
         "--unshare-pid" => (
             0,
-            Warn("Windows has no process namespace; the command can still see other processes"),
+            Warn("no process namespace here; the command can still see other processes"),
         ),
-        "--unshare-uts" => (0, Warn("Windows has no hostname namespace")),
-        "--unshare-cgroup" | "--unshare-cgroup-try" => (0, Warn("Windows has no cgroups")),
-        "--as-pid-1" => (0, Warn("Windows has no process namespace")),
-        "--new-session" => (0, Warn("the command still shares roomwrap's console")),
-        "--proc" | "--dev" | "--mqueue" => (1, Warn("Windows has no such filesystem to mount")),
-        "--hostname" => (1, Warn("Windows has no hostname namespace")),
+        "--unshare-uts" => (0, Warn("no hostname namespace here")),
+        "--unshare-cgroup" | "--unshare-cgroup-try" => (0, Warn("no cgroups here")),
+        "--as-pid-1" => (0, Warn("no process namespace here")),
+        "--proc" | "--dev" | "--mqueue" => (1, Warn("no such filesystem to mount here")),
+        "--hostname" => (1, Warn("no hostname namespace here")),
         "--argv0" => (1, Warn("not supported yet; the command gets its own name")),
-        "--exec-label" | "--file-label" => (1, Warn("Windows has no SELinux labels")),
+        "--exec-label" | "--file-label" => (1, Warn("no SELinux labels here")),
         "--perms" | "--size" => (1, Warn("only applies to files roomwrap would create")),
-        "--cap-add" => (1, Refuse("the app container holds no privileges to add")),
-        "--uid" | "--gid" => (1, Refuse("Windows has no user namespace to map IDs in")),
-        "--seccomp" | "--add-seccomp-fd" => (1, Refuse("Windows has no seccomp filter")),
+        "--cap-add" => (1, Refuse("the sandbox holds no privileges to add")),
+        "--uid" | "--gid" => (1, Refuse("no user namespace to map IDs in here")),
+        "--seccomp" | "--add-seccomp-fd" => (1, Refuse("no seccomp filter here")),
         "--dir" | "--chmod" | "--symlink" => (
             if flag == "--dir" { 1 } else { 2 },
             Refuse("without a private mount namespace this would change your real files"),
@@ -120,9 +136,9 @@ fn fallback(flag: &str) -> Option<(usize, Fallback)> {
         | "--userns-block-fd" | "--userns" | "--userns2" | "--pidns" => {
             (1, Refuse("roomwrap does not take file descriptors"))
         }
-        "--overlay-src" | "--tmp-overlay" => (1, Refuse("Windows has no overlay mounts")),
-        "--ro-overlay" => (1, Refuse("Windows has no overlay mounts")),
-        "--overlay" => (2, Refuse("Windows has no overlay mounts")),
+        "--overlay-src" | "--tmp-overlay" => (1, Refuse("no overlay mounts here")),
+        "--ro-overlay" => (1, Refuse("no overlay mounts here")),
+        "--overlay" => (2, Refuse("no overlay mounts here")),
         _ => return None,
     })
 }
@@ -133,35 +149,63 @@ fn lexical_key(path: &str) -> String {
     while key.len() > 1 && key.ends_with('/') && !key.ends_with(":/") {
         key.pop();
     }
-    key.to_lowercase()
+    // Windows names are mostly case-insensitive; elsewhere a volume can be
+    // case-sensitive, so spellings must match exactly, or name one file.
+    if cfg!(windows) {
+        key.to_lowercase()
+    } else {
+        key
+    }
 }
 
-/// bubblewrap mounts SRC at DEST. Windows has no mount namespace, so the
+/// Whether two paths name the same file: the same volume and file number,
+/// where there is one.
+#[cfg(unix)]
+fn same_file(a: &str, b: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_file(a: &str, b: &str) -> bool {
+    matches!(
+        (dunce::canonicalize(a), dunce::canonicalize(b)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+/// bubblewrap mounts SRC at DEST. Windows and macOS have no mount namespace here, so the
 /// command sees each path where it really is: SRC and DEST must match.
 fn same_path(flag: &str, src: &str, dest: &str) -> Result<(), String> {
     if lexical_key(src) == lexical_key(dest) {
         return Ok(());
     }
-    if let (Ok(a), Ok(b)) = (dunce::canonicalize(src), dunce::canonicalize(dest))
-        && a == b
-    {
+    if same_file(src, dest) {
         return Ok(());
     }
     Err(format!(
-        "{flag} {src} {dest}: roomwrap can't put a path somewhere else on Windows, \
+        "{flag} {src} {dest}: roomwrap can't put a path somewhere else, \
          so SRC and DEST must be the same path"
     ))
 }
 
 type Parsed = (Action, Vec<String>);
 
+enum EnvChange {
+    Clear,
+    Set(String, String),
+    Unset(String),
+}
+
 fn parse(args: Vec<String>) -> Result<Parsed, String> {
     let mut policy = Policy::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut chdir: Option<PathBuf> = None;
-    let mut clear_env = false;
-    // Environment changes in order; the last one for a variable wins.
-    let mut env_ops: Vec<(String, Option<String>)> = Vec::new();
+    // Environment changes, kept in the order given, as bubblewrap applies them.
+    let mut env_ops: Vec<EnvChange> = Vec::new();
     let mut revoke = false;
     let first = args.first().cloned().unwrap_or_default();
     let mut iter = args.into_iter();
@@ -190,7 +234,10 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
             | "--ro-bind-try" => {
                 let src = value(&mut iter, flag)?;
                 let dest = value(&mut iter, flag)?;
-                if flag.ends_with("-try") && !Path::new(&src).exists() {
+                // Skip a missing source as bubblewrap does, but only when it
+                // is surely missing: a source that can't be checked is kept,
+                // so a read-only rule inside a writable one is never dropped.
+                if flag.ends_with("-try") && matches!(Path::new(&src).try_exists(), Ok(false)) {
                     continue;
                 }
                 same_path(flag, &src, &dest)?;
@@ -201,22 +248,20 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
                 };
                 policy = policy.rule(src, access);
             }
-            "--remount-ro" => policy = policy.ro_bind(value(&mut iter, flag)?),
+            "--remount-ro" => policy = policy.remount_ro(value(&mut iter, flag)?),
             "--tmpfs" | "--hide" => policy = policy.hide(value(&mut iter, flag)?),
             "--unshare-net" | "--unshare-all" => policy = policy.network(Network::Deny),
             "--share-net" => policy = policy.network(Network::Allow),
             "--share-desktop" => policy = policy.desktop(Desktop::Shared),
+            "--new-session" => policy = policy.new_session(true),
             "--chdir" => chdir = Some(PathBuf::from(value(&mut iter, flag)?)),
             "--setenv" => {
                 let key = value(&mut iter, flag)?;
                 let val = value(&mut iter, flag)?;
-                env_ops.push((key, Some(val)));
+                env_ops.push(EnvChange::Set(key, val));
             }
-            "--unsetenv" => env_ops.push((value(&mut iter, flag)?, None)),
-            "--clearenv" => {
-                clear_env = true;
-                env_ops.clear();
-            }
+            "--unsetenv" => env_ops.push(EnvChange::Unset(value(&mut iter, flag)?)),
+            "--clearenv" => env_ops.push(EnvChange::Clear),
             "--die-with-parent" => {}
             "--profile" => policy = policy.profile(value(&mut iter, flag)?),
             "--revoke" => revoke = true,
@@ -257,24 +302,24 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
     if let Some(dir) = chdir {
         command = command.current_dir(dir);
     }
-    if clear_env {
-        command = command.env_clear();
-    }
-    let mut last: Vec<(String, Option<String>)> = Vec::new();
-    for (key, val) in env_ops {
-        last.retain(|(k, _)| !k.eq_ignore_ascii_case(&key));
-        last.push((key, val));
-    }
-    for (key, val) in last {
-        command = match val {
-            Some(val) => command.env(key, val),
-            None => command.env_remove(key),
+    for change in env_ops {
+        command = match change {
+            EnvChange::Clear => command.env_clear(),
+            EnvChange::Set(key, val) => command.env(key, val),
+            EnvChange::Unset(key) => command.env_remove(key),
         };
     }
     Ok((Action::Run(policy, command), warnings))
 }
 
 fn main() -> ExitCode {
+    // A caller that ignores SIGCHLD passes that on; roomwrap waits for the
+    // command itself, so it takes the default back.
+    #[cfg(target_os = "macos")]
+    // SAFETY: setting a standard action before any thread starts.
+    unsafe {
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+    }
     let action = match parse(std::env::args().skip(1).collect()) {
         Ok((action, warnings)) => {
             for warning in warnings {
@@ -283,13 +328,13 @@ fn main() -> ExitCode {
             action
         }
         Err(message) => {
-            eprintln!("roomwrap: {message}\n\n{USAGE}");
+            eprintln!("roomwrap: {message}\n\n{}", usage());
             return ExitCode::from(ROOMWRAP_FAILURE);
         }
     };
     match action {
         Action::Help => {
-            println!("{USAGE}");
+            println!("{}", usage());
             ExitCode::SUCCESS
         }
         Action::Version => {
@@ -341,11 +386,17 @@ mod tests {
     }
 
     #[test]
+    fn source_and_destination_compare_by_case_only_on_windows() {
+        let parsed = parse(args(&["--bind", "/no/Such", "/no/such", "true"]));
+        assert_eq!(parsed.is_ok(), cfg!(windows));
+    }
+
+    #[test]
     fn parses_bwrap_rules_and_command() {
         let parsed = action(&[
             "--bind",
             r"C:\repo",
-            r"C:\Repo\",
+            r"C:\repo\",
             "--ro-bind",
             r"C:\repo\.git",
             "C:/repo/.git",
@@ -401,10 +452,13 @@ mod tests {
     }
 
     #[test]
-    fn last_environment_change_wins() {
+    fn environment_changes_keep_their_order() {
         assert_eq!(
-            action(&["--setenv", "A", "1", "--unsetenv", "a", "c"]),
-            Action::Run(Policy::new(), Command::new("c").env_remove("a"))
+            action(&["--setenv", "A", "1", "--unsetenv", "A", "c"]),
+            Action::Run(
+                Policy::new(),
+                Command::new("c").env("A", "1").env_remove("A")
+            )
         );
         assert_eq!(
             action(&[
@@ -417,7 +471,10 @@ mod tests {
                 "2",
                 "c"
             ]),
-            Action::Run(Policy::new(), Command::new("c").env_clear().env("B", "2"))
+            Action::Run(
+                Policy::new(),
+                Command::new("c").env("A", "1").env_clear().env("B", "2")
+            )
         );
     }
 
@@ -516,8 +573,8 @@ mod tests {
     }
 
     #[test]
-    fn run_is_unsupported_off_windows() {
-        if cfg!(windows) {
+    fn run_is_unsupported_off_windows_and_macos() {
+        if cfg!(any(windows, target_os = "macos")) {
             return;
         }
         let err = roomwrap::run(&Policy::new(), &Command::new("true")).unwrap_err();

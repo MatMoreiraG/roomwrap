@@ -15,20 +15,14 @@
 
 use std::ffi::c_void;
 
-use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
-use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
-use windows_sys::Win32::Foundation::GetLastError;
-use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::WindowsFirewall::NetworkIsolationGetAppContainerConfig;
 use windows_sys::Win32::NetworkManagement::WindowsFirewall::NetworkIsolationSetAppContainerConfig;
 use windows_sys::Win32::Security::EqualSid;
 use windows_sys::Win32::Security::SID_AND_ATTRIBUTES;
-use windows_sys::Win32::System::Threading::CreateMutexW;
 
 use super::appcontainer::Sid;
 use super::winutil::format_last_error;
-use super::winutil::to_wide;
 use crate::Error;
 
 /// How many runs with loopback can go at once.
@@ -38,33 +32,37 @@ fn slot_name(i: usize) -> String {
     format!("rw.loopback.{i}")
 }
 
-/// A container name that `allow_loopback` exempts, held for one run.
+/// A container name that `allow_loopback` exempts, held for one run by a
+/// lock on a file of the user's, so runs in every Windows session of the
+/// user see it taken, and the system lets go of it if the run dies.
 pub(crate) struct Slot {
-    mutex: HANDLE,
+    _lock: std::fs::File,
     pub(crate) name: String,
 }
 
-impl Drop for Slot {
-    fn drop(&mut self) {
-        unsafe { CloseHandle(self.mutex) };
-    }
+fn slot_dir() -> std::path::PathBuf {
+    super::state_dir().join("loopback")
 }
 
-/// Take a free name, or `None` when every one is in use.
+/// Take a free name, or `None` when every one is in use or the locks can't
+/// be made.
 pub(crate) fn take_slot() -> Option<Slot> {
+    let dir = slot_dir();
+    std::fs::create_dir_all(&dir).ok()?;
     for i in 0..SLOTS {
         let name = slot_name(i);
-        let mutex_name = to_wide(format!("Local\\roomwrap-{name}"));
-        let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
-        if mutex.is_null() {
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(format!("{name}.lock")))
+        else {
             continue;
+        };
+        if file.try_lock().is_ok() {
+            return Some(Slot { _lock: file, name });
         }
-        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            // Another run holds this one.
-            unsafe { CloseHandle(mutex) };
-            continue;
-        }
-        return Some(Slot { mutex, name });
     }
     None
 }

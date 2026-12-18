@@ -4,6 +4,7 @@
 
 //! What a sandboxed command may touch, and the command itself.
 
+use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -71,8 +72,11 @@ pub struct Rule {
 pub struct Policy {
     pub(crate) profile: String,
     pub(crate) rules: Vec<Rule>,
+    /// `--remount-ro` paths, each with the number of rules given before it.
+    pub(crate) remounts: Vec<(usize, PathBuf)>,
     pub(crate) network: Network,
     pub(crate) desktop: Desktop,
+    pub(crate) new_session: bool,
 }
 
 impl Default for Policy {
@@ -91,8 +95,10 @@ impl Policy {
         Self {
             profile: DEFAULT_PROFILE.to_string(),
             rules: Vec::new(),
+            remounts: Vec::new(),
             network: Network::Allow,
             desktop: Desktop::Private,
+            new_session: false,
         }
     }
 
@@ -127,9 +133,29 @@ impl Policy {
         self.rule(path, Access::Hidden)
     }
 
+    /// Make what the rules so far let the command write at `path` read-only,
+    /// like bubblewrap's `--remount-ro`: a hidden or read-only path stays as
+    /// it is, deeper rules keep what they give, and a path no rule gives is
+    /// refused when the run starts. Applied to the paths as they are on
+    /// disk, so another spelling of a hidden path can't show it.
+    pub fn remount_ro(mut self, path: impl Into<PathBuf>) -> Self {
+        self.remounts.push((self.rules.len(), path.into()));
+        self
+    }
+
     /// Set the network rule.
     pub fn network(mut self, network: Network) -> Self {
         self.network = network;
+        self
+    }
+
+    /// Keep the command away from roomwrap's terminal, as bubblewrap's
+    /// `--new-session`: on Windows it gets a console of its own, on macOS a
+    /// session of its own, even when roomwrap runs in a terminal. Without
+    /// it, that happens only when roomwrap's input and output are not a
+    /// terminal.
+    pub fn new_session(mut self, new_session: bool) -> Self {
+        self.new_session = new_session;
         self
     }
 
@@ -173,9 +199,26 @@ impl Policy {
 pub struct Command {
     pub(crate) argv: Vec<String>,
     pub(crate) cwd: Option<PathBuf>,
-    pub(crate) clear_env: bool,
-    pub(crate) set_env: Vec<(String, String)>,
-    pub(crate) unset_env: Vec<String>,
+    /// Changes to the environment, applied in order.
+    pub(crate) env_ops: Vec<EnvOp>,
+}
+
+/// One change to the command's environment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EnvOp {
+    Clear,
+    Set(String, String),
+    Unset(String),
+}
+
+/// Whether two variable names are the same one: regardless of case on
+/// Windows, exactly elsewhere.
+pub(crate) fn same_var(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy().to_uppercase() == b.to_string_lossy().to_uppercase()
+    } else {
+        a == b
+    }
 }
 
 impl Command {
@@ -185,9 +228,7 @@ impl Command {
         Self {
             argv: vec![program.into()],
             cwd: None,
-            clear_env: false,
-            set_env: Vec::new(),
-            unset_env: Vec::new(),
+            env_ops: Vec::new(),
         }
     }
 
@@ -213,22 +254,65 @@ impl Command {
         self
     }
 
-    /// Start from an empty environment instead of inheriting this process's.
+    /// Drop every variable set so far, this process's included. Changes
+    /// apply in the order they are made, as bubblewrap's `--clearenv`.
     pub fn env_clear(mut self) -> Self {
-        self.clear_env = true;
+        self.env_ops.push(EnvOp::Clear);
         self
     }
 
     /// Set an environment variable.
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.set_env.push((key.into(), value.into()));
+        self.env_ops.push(EnvOp::Set(key.into(), value.into()));
         self
     }
 
     /// Remove an environment variable.
     pub fn env_remove(mut self, key: impl Into<String>) -> Self {
-        self.unset_env.push(key.into());
+        self.env_ops.push(EnvOp::Unset(key.into()));
         self
+    }
+
+    /// Refuse what can't be passed on as given: an empty command, a NUL in
+    /// an argument, the folder or a variable, and a variable name that is
+    /// empty or holds `=`, which would add or cut variables.
+    pub(crate) fn validate(&self) -> Result<(), crate::Error> {
+        let bad = |what: &str| Err(crate::Error::InvalidPolicy(what.to_string()));
+        if self.argv.first().is_none_or(String::is_empty) {
+            return bad("no command given");
+        }
+        if self.argv.iter().any(|a| a.contains('\0')) {
+            return bad("an argument holds a NUL character");
+        }
+        if self
+            .cwd
+            .as_ref()
+            .is_some_and(|d| d.as_os_str().to_string_lossy().contains('\0'))
+        {
+            return bad("the working folder holds a NUL character");
+        }
+        for op in &self.env_ops {
+            let (key, value) = match op {
+                EnvOp::Clear => continue,
+                EnvOp::Set(key, value) => (key, Some(value)),
+                EnvOp::Unset(key) => (key, None),
+            };
+            if key.is_empty() || key.contains(['=', '\0']) {
+                return bad(&format!("bad environment variable name {key:?}"));
+            }
+            if value.is_some_and(|v| v.contains('\0')) {
+                return bad(&format!("the value of {key} holds a NUL character"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the command removes `key` at some point.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn unsets(&self, key: &str) -> bool {
+        self.env_ops
+            .iter()
+            .any(|op| matches!(op, EnvOp::Unset(k) if same_var(k.as_ref(), key.as_ref())))
     }
 
     /// The program and its arguments.
@@ -236,16 +320,19 @@ impl Command {
         &self.argv
     }
 
-    /// Build the environment the command will see, starting from `base`.
-    /// Keys compare case-insensitively, as on Windows.
-    pub(crate) fn environment(&self, base: Vec<(String, String)>) -> Vec<(String, String)> {
-        let mut env = if self.clear_env { Vec::new() } else { base };
-        for key in &self.unset_env {
-            env.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
-        }
-        for (key, value) in &self.set_env {
-            env.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
-            env.push((key.clone(), value.clone()));
+    /// Build the environment the command will see, starting from `base`,
+    /// which may hold names and values that are not valid Unicode.
+    pub(crate) fn environment(&self, base: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+        let mut env = base;
+        for op in &self.env_ops {
+            match op {
+                EnvOp::Clear => env.clear(),
+                EnvOp::Unset(key) => env.retain(|(k, _)| !same_var(k, key.as_ref())),
+                EnvOp::Set(key, value) => {
+                    env.retain(|(k, _)| !same_var(k, key.as_ref()));
+                    env.push((key.into(), value.into()));
+                }
+            }
         }
         env
     }
@@ -294,6 +381,74 @@ pub(crate) fn path_key(path: &Path) -> String {
     key.to_lowercase()
 }
 
+/// Drop the rules a later rule covers, as a later bubblewrap mount covers
+/// what was mounted below it earlier: a rule is dropped when a rule after it
+/// is on the same path or one above it (`covers(later, earlier)`). What is
+/// left never depends on order again: a deeper rule always came after the
+/// rules above it, so the deepest rule covering a path is the one that
+/// applies there.
+pub(crate) fn drop_covered<P: AsRef<Path>>(
+    rules: Vec<(P, Access)>,
+    covers: impl Fn(&Path, &Path) -> bool,
+) -> Vec<(P, Access)> {
+    let keep: Vec<bool> = (0..rules.len())
+        .map(|i| {
+            !rules[i + 1..]
+                .iter()
+                .any(|(later, _)| covers(later.as_ref(), rules[i].0.as_ref()))
+        })
+        .collect();
+    rules
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(rule, keep)| keep.then_some(rule))
+        .collect()
+}
+
+/// Apply the `--remount-ro` paths to resolved rules. Each one at `path`,
+/// given after the first `at` rules, looks at the rules before it: when the
+/// last one covering `path` is writable, a read-only rule for `path` goes in
+/// there, followed by a copy of each earlier rule deeper than `path`, so
+/// those keep what they give, as bubblewrap's remount, which leaves the
+/// mounts below alone. A hidden or read-only path is left as it is.
+pub(crate) fn apply_remounts(
+    rules: Vec<(PathBuf, Access)>,
+    remounts: Vec<(usize, PathBuf)>,
+    covers: impl Fn(&Path, &Path) -> bool,
+) -> Result<Vec<(PathBuf, Access)>, crate::Error> {
+    let mut out: Vec<(PathBuf, Access)> = Vec::new();
+    let mut remounts = remounts.into_iter().peekable();
+    let count = rules.len();
+    let mut rules = rules.into_iter();
+    for index in 0..=count {
+        while let Some((_, path)) = remounts.next_if(|(at, _)| *at <= index) {
+            let covering = out.iter().rev().find(|(root, _)| covers(root, &path));
+            match covering.map(|(_, access)| *access) {
+                None => {
+                    return Err(crate::Error::InvalidPolicy(format!(
+                        "--remount-ro {}: no rule gives this path",
+                        path.display()
+                    )));
+                }
+                Some(Access::ReadWrite) => {
+                    let deeper: Vec<(PathBuf, Access)> = out
+                        .iter()
+                        .filter(|(inner, _)| *inner != path && covers(&path, inner))
+                        .cloned()
+                        .collect();
+                    out.push((path, Access::ReadOnly));
+                    out.extend(deeper);
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some(rule) = rules.next() {
+            out.push(rule);
+        }
+    }
+    Ok(out)
+}
+
 /// Capability name for one grant, derived from the profile, the kind of
 /// grant and the path key. Windows turns the name into a capability SID
 /// (`S-1-15-3-1024-...`). The same inputs always give the same capability,
@@ -317,6 +472,71 @@ pub(crate) fn capability_name(profile: &str, kind: CapKind, key: &str) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_later_rule_covers_what_is_under_it() {
+        let covers = |root: &Path, path: &Path| path.starts_with(root);
+        let rules = vec![
+            ("/a", Access::ReadWrite),
+            ("/a/b/c", Access::ReadOnly),
+            ("/a/b", Access::Hidden),
+            ("/a/b/d", Access::ReadOnly),
+            ("/x/y", Access::ReadOnly),
+            ("/x/y", Access::Hidden),
+        ];
+        let kept: Vec<(&str, Access)> = drop_covered(rules, |l, e| covers(l, e))
+            .into_iter()
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                ("/a", Access::ReadWrite),
+                ("/a/b", Access::Hidden),
+                ("/a/b/d", Access::ReadOnly),
+                ("/x/y", Access::Hidden),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_remount_makes_only_what_is_writable_read_only() {
+        let covers = |root: &Path, path: &Path| path.starts_with(root);
+        let p = PathBuf::from;
+        let rules = vec![
+            (p("/w"), Access::ReadWrite),
+            (p("/w/secret"), Access::Hidden),
+            (p("/w/ro"), Access::ReadOnly),
+            (p("/w/deep/rw"), Access::ReadWrite),
+        ];
+        let out = apply_remounts(
+            rules.clone(),
+            vec![(4, p("/w")), (4, p("/w/secret")), (4, p("/w/ro"))],
+            covers,
+        )
+        .unwrap();
+        let out = drop_covered(out, covers);
+        assert_eq!(
+            out,
+            vec![
+                (p("/w"), Access::ReadOnly),
+                (p("/w/secret"), Access::Hidden),
+                (p("/w/ro"), Access::ReadOnly),
+                (p("/w/deep/rw"), Access::ReadWrite),
+            ]
+        );
+        // A rule after the remount still wins.
+        let out = apply_remounts(
+            vec![(p("/w"), Access::ReadWrite), (p("/w"), Access::ReadWrite)],
+            vec![(1, p("/w"))],
+            covers,
+        )
+        .unwrap();
+        assert_eq!(
+            drop_covered(out, covers),
+            vec![(p("/w"), Access::ReadWrite)]
+        );
+        assert!(apply_remounts(rules, vec![(0, p("/w"))], covers).is_err());
+    }
 
     #[test]
     fn path_key_normalizes_windows_spellings() {
@@ -373,26 +593,46 @@ mod tests {
     }
 
     #[test]
-    fn environment_applies_clear_unset_and_set() {
-        let base = vec![
-            ("Path".to_string(), "C:\\bin".to_string()),
-            ("SECRET".to_string(), "1".to_string()),
-            ("Keep".to_string(), "yes".to_string()),
-        ];
+    fn environment_applies_changes_in_order() {
+        let os = |pairs: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
+            pairs.iter().map(|(k, v)| (k.into(), v.into())).collect()
+        };
+        let base = os(&[("PATH", "/bin"), ("SECRET", "1"), ("Keep", "yes")]);
         let cmd = Command::new("x")
-            .env_remove("secret")
-            .env("PATH", "D:\\bin");
+            .env_remove("SECRET")
+            .env("PATH", "/usr/bin");
         assert_eq!(
             cmd.environment(base.clone()),
-            vec![
-                ("Keep".to_string(), "yes".to_string()),
-                ("PATH".to_string(), "D:\\bin".to_string()),
-            ]
+            os(&[("Keep", "yes"), ("PATH", "/usr/bin")])
         );
-        let cleared = Command::new("x").env_clear().env("A", "b");
+        let cleared = Command::new("x").env("Z", "1").env_clear().env("A", "b");
+        assert_eq!(cleared.environment(base.clone()), os(&[("A", "b")]));
+        // A later removal cancels an earlier setting.
+        let undone = Command::new("x").env("A", "1").env_remove("A");
+        assert_eq!(undone.environment(Vec::new()), os(&[]));
+        // Names are case-sensitive except on Windows.
+        let other_case = Command::new("x").env_remove("secret");
         assert_eq!(
-            cleared.environment(base),
-            vec![("A".to_string(), "b".to_string())]
+            other_case.environment(base.clone()).len(),
+            if cfg!(windows) { 2 } else { 3 }
         );
+        // Names and values that are not Unicode pass through.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let odd = vec![(OsString::from("ODD"), OsString::from_vec(vec![0xff]))];
+            assert_eq!(Command::new("x").environment(odd.clone()), odd);
+        }
+    }
+
+    #[test]
+    fn commands_that_cannot_be_passed_on_are_refused() {
+        assert!(Command::new("x").validate().is_ok());
+        assert!(Command::new("").validate().is_err());
+        assert!(Command::new("x").arg("a\0b").validate().is_err());
+        assert!(Command::new("x").env("A=B", "1").validate().is_err());
+        assert!(Command::new("x").env("", "1").validate().is_err());
+        assert!(Command::new("x").env("A", "1\0B=2").validate().is_err());
+        assert!(Command::new("x").env_remove("A\0").validate().is_err());
     }
 }

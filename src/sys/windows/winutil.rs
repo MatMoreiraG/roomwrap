@@ -70,7 +70,10 @@ pub fn quote_windows_arg(arg: &str) -> String {
 /// cmd does not parse CRT quoting: escaping the script like a normal argument
 /// would put literal backslashes before its quotes. With /s, cmd strips
 /// exactly the outer pair of quotes and runs the rest as written.
-fn cmd_script_command_line(argv: &[String]) -> Option<String> {
+///
+/// A script split over several arguments is refused: cmd has no quoting that
+/// keeps each one a single word, so an argument could turn into more script.
+fn cmd_script_command_line(argv: &[String]) -> Option<Result<String, String>> {
     let (program, rest) = argv.split_first()?;
     let name = program.rsplit(['/', '\\']).next()?;
     if !(name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd"))
@@ -91,11 +94,11 @@ fn cmd_script_command_line(argv: &[String]) -> Option<String> {
     let script = match script {
         [] => return None,
         [only] => only.clone(),
-        many => many
-            .iter()
-            .map(|arg| quote_windows_arg(arg))
-            .collect::<Vec<_>>()
-            .join(" "),
+        _ => {
+            return Some(Err(format!(
+                "{program} {run_switch}: give the script as one argument"
+            )));
+        }
     };
     if script.contains('\0') {
         return None;
@@ -106,18 +109,19 @@ fn cmd_script_command_line(argv: &[String]) -> Option<String> {
         line.push_str(switch);
     }
     line.push_str(&format!(" /s {run_switch} \"{script}\""));
-    Some(line)
+    Some(Ok(line))
 }
 
 /// Build a Windows command line for CreateProcess-style APIs.
-pub fn argv_to_command_line(argv: &[String]) -> String {
+pub fn argv_to_command_line(argv: &[String]) -> Result<String, String> {
     if let Some(command_line) = cmd_script_command_line(argv) {
         return command_line;
     }
-    argv.iter()
+    Ok(argv
+        .iter()
         .map(|arg| quote_windows_arg(arg))
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" "))
 }
 
 // Produce a readable description for a Win32 error code.
@@ -149,12 +153,51 @@ pub fn format_last_error(err: i32) -> String {
     }
 }
 
+/// The user's profile folder, as Windows has it for the account roomwrap
+/// runs as: looked up by the process's token, never read from the
+/// environment, which the caller sets as it likes.
+pub fn profile_dir() -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+    use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: our own process's token, closed below.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: Windows writes at most `len` wide characters, NUL included.
+    let ok = unsafe { GetUserProfileDirectoryW(token, buf.as_mut_ptr(), &mut len) } != 0;
+    // SAFETY: the token opened above.
+    unsafe { CloseHandle(token) };
+    if !ok {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    (end > 0).then(|| std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..end])))
+}
+
 #[cfg(test)]
 mod tests {
     use super::argv_to_command_line;
 
     fn line(argv: &[&str]) -> String {
-        argv_to_command_line(&argv.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        argv_to_command_line(&argv.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+    }
+
+    #[test]
+    fn a_cmd_script_in_several_arguments_is_refused() {
+        let argv: Vec<String> = ["cmd.exe", "/c", "echo", "a\" & calc"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(argv_to_command_line(&argv).is_err());
     }
 
     #[test]

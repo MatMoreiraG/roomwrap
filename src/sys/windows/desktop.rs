@@ -165,8 +165,16 @@ impl PrivateDesktop {
             return Err(last_error("CreateWindowStationW"));
         }
         // A desktop is made on the calling process's window station, so
-        // switch to the new one for the call and back right after.
+        // switch to the new one for the call and back right after. The
+        // station is the whole process's: runs on other threads wait.
+        static SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _switch = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
         let ours = unsafe { GetProcessWindowStation() };
+        if ours.is_null() {
+            let err = last_error("GetProcessWindowStation");
+            unsafe { CloseWindowStation(station) };
+            return Err(err);
+        }
         if unsafe { SetProcessWindowStation(station) } == 0 {
             let err = last_error("SetProcessWindowStation");
             unsafe { CloseWindowStation(station) };
@@ -183,9 +191,15 @@ impl PrivateDesktop {
             )
         };
         let desktop_err = desktop.is_null().then(|| last_error("CreateDesktopW"));
-        unsafe { SetProcessWindowStation(ours) };
-        if let Some(err) = desktop_err {
-            unsafe { CloseWindowStation(station) };
+        let back_err = (unsafe { SetProcessWindowStation(ours) } == 0)
+            .then(|| last_error("SetProcessWindowStation"));
+        if let Some(err) = desktop_err.or(back_err) {
+            unsafe {
+                if !desktop.is_null() {
+                    CloseDesktop(desktop);
+                }
+                CloseWindowStation(station);
+            }
             return Err(err);
         }
         Ok(Self {

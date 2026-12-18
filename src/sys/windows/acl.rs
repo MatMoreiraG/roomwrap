@@ -139,7 +139,7 @@ pub unsafe fn dacl_mask_allows(
     psids: &[*mut c_void],
     desired_mask: u32,
     require_all_bits: bool,
-) -> bool {
+) -> Result<bool> {
     dacl_mask_allows_with_scope(
         p_dacl,
         psids,
@@ -161,9 +161,11 @@ unsafe fn dacl_mask_allows_with_scope(
     desired_mask: u32,
     require_all_bits: bool,
     scope: AceScope,
-) -> bool {
+) -> Result<bool> {
+    // A null DACL grants everyone everything; callers refuse those paths
+    // before asking. Report no ACE, so a grant is still written.
     if p_dacl.is_null() {
-        return false;
+        return Ok(false);
     }
     let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
     let ok = GetAclInformation(
@@ -173,7 +175,7 @@ unsafe fn dacl_mask_allows_with_scope(
         AclSizeInformation,
     );
     if ok == 0 {
-        return false;
+        return Err(anyhow!("GetAclInformation failed: {}", GetLastError()));
     }
     let mapping = GENERIC_MAPPING {
         GenericRead: FILE_GENERIC_READ,
@@ -184,7 +186,7 @@ unsafe fn dacl_mask_allows_with_scope(
     for i in 0..(info.AceCount as usize) {
         let mut p_ace: *mut c_void = std::ptr::null_mut();
         if GetAce(p_dacl as *const ACL, i as u32, &mut p_ace) == 0 {
-            continue;
+            return Err(anyhow!("GetAce failed: {}", GetLastError()));
         }
         let hdr = &*(p_ace as *const ACE_HEADER);
         if hdr.AceType != ACCESS_ALLOWED_ACE_TYPE {
@@ -217,19 +219,23 @@ unsafe fn dacl_mask_allows_with_scope(
         if (require_all_bits && (mask & desired_mask) == desired_mask)
             || (!require_all_bits && (mask & desired_mask) != 0)
         {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 enum DenyAceScope {
     Any,
 }
 
-unsafe fn dacl_has_deny_mask(p_dacl: *mut ACL, scope: DenyAceScope, deny_mask: u32) -> bool {
+unsafe fn dacl_has_deny_mask(
+    p_dacl: *mut ACL,
+    scope: DenyAceScope,
+    deny_mask: u32,
+) -> Result<bool> {
     if p_dacl.is_null() {
-        return false;
+        return Ok(false);
     }
     let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
     let ok = GetAclInformation(
@@ -239,7 +245,7 @@ unsafe fn dacl_has_deny_mask(p_dacl: *mut ACL, scope: DenyAceScope, deny_mask: u
         AclSizeInformation,
     );
     if ok == 0 {
-        return false;
+        return Err(anyhow!("GetAclInformation failed: {}", GetLastError()));
     }
     let mapping = GENERIC_MAPPING {
         GenericRead: FILE_GENERIC_READ,
@@ -250,7 +256,7 @@ unsafe fn dacl_has_deny_mask(p_dacl: *mut ACL, scope: DenyAceScope, deny_mask: u
     for i in 0..info.AceCount {
         let mut p_ace: *mut c_void = std::ptr::null_mut();
         if GetAce(p_dacl as *const ACL, i, &mut p_ace) == 0 {
-            continue;
+            return Err(anyhow!("GetAce failed: {}", GetLastError()));
         }
         let hdr = &*(p_ace as *const ACE_HEADER);
         if hdr.AceType != ACCESS_DENIED_ACE_TYPE {
@@ -261,10 +267,10 @@ unsafe fn dacl_has_deny_mask(p_dacl: *mut ACL, scope: DenyAceScope, deny_mask: u
         let mut denied_mask = ace.Mask;
         MapGenericMask(&mut denied_mask, &mapping);
         if ((ace.Mask | denied_mask) & deny_mask) != 0 {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 // Grant DELETE on each inheriting descendant instead of FILE_DELETE_CHILD on
@@ -278,15 +284,17 @@ unsafe fn dacl_allow_mask_needs_refresh(
     psid: *mut c_void,
     allow_mask: u32,
     disallow_mask: u32,
-) -> bool {
-    !dacl_mask_allows(p_dacl, &[psid], allow_mask, /*require_all_bits*/ true)
-        || dacl_mask_allows_with_scope(
-            p_dacl,
-            &[psid],
-            disallow_mask,
-            /*require_all_bits*/ false,
-            AceScope::Explicit,
-        )
+) -> Result<bool> {
+    Ok(
+        !dacl_mask_allows(p_dacl, &[psid], allow_mask, /*require_all_bits*/ true)?
+            || dacl_mask_allows_with_scope(
+                p_dacl,
+                &[psid],
+                disallow_mask,
+                /*require_all_bits*/ false,
+                AceScope::Explicit,
+            )?,
+    )
 }
 
 unsafe fn ensure_allow_mask_aces_with_inheritance_impl(
@@ -350,45 +358,45 @@ unsafe fn ensure_allow_mask_aces_with_inheritance_impl(
         }
         None => fetch_dacl_handle(path)?,
     };
-    let mut entries: Vec<EXPLICIT_ACCESS_W> = Vec::new();
-    for sid in sids {
-        // A new allow can outrank another trustee's inherited deny, including a
-        // file-only deny on children. Without the complete token, preserve every deny.
-        if access_mode == GRANT_ACCESS
-            && dacl_has_deny_mask(
-                p_dacl,
-                DenyAceScope::Any,
-                allow_mask
-                    | GENERIC_READ_MASK
-                    | GENERIC_WRITE_MASK
-                    | GENERIC_EXECUTE_MASK
-                    | GENERIC_ALL_MASK,
-            )
-        {
-            continue;
-        }
-        if !dacl_allow_mask_needs_refresh(p_dacl, *sid, allow_mask, disallow_mask)
-            || inheritance == 0 && p_dacl.is_null()
-        {
-            continue;
-        }
-        entries.push(EXPLICIT_ACCESS_W {
-            grfAccessPermissions: allow_mask,
-            grfAccessMode: access_mode,
-            grfInheritance: inheritance,
-            Trustee: TRUSTEE_W {
-                pMultipleTrustee: std::ptr::null_mut(),
-                MultipleTrusteeOperation: 0,
-                TrusteeForm: TRUSTEE_IS_SID,
-                TrusteeType: TRUSTEE_IS_UNKNOWN,
-                ptstrName: *sid as *mut u16,
-            },
-        });
-    }
     let mut p_new_dacl: *mut ACL = std::ptr::null_mut();
     // Collect errors before releasing either allocation so every update path
     // shares the same cleanup, including failure to open the write handle.
     let result = (|| -> Result<bool> {
+        let mut entries: Vec<EXPLICIT_ACCESS_W> = Vec::new();
+        for sid in sids {
+            // A new allow can outrank another trustee's inherited deny, including a
+            // file-only deny on children. Without the complete token, preserve every deny.
+            if access_mode == GRANT_ACCESS
+                && dacl_has_deny_mask(
+                    p_dacl,
+                    DenyAceScope::Any,
+                    allow_mask
+                        | GENERIC_READ_MASK
+                        | GENERIC_WRITE_MASK
+                        | GENERIC_EXECUTE_MASK
+                        | GENERIC_ALL_MASK,
+                )?
+            {
+                continue;
+            }
+            if !dacl_allow_mask_needs_refresh(p_dacl, *sid, allow_mask, disallow_mask)?
+                || inheritance == 0 && p_dacl.is_null()
+            {
+                continue;
+            }
+            entries.push(EXPLICIT_ACCESS_W {
+                grfAccessPermissions: allow_mask,
+                grfAccessMode: access_mode,
+                grfInheritance: inheritance,
+                Trustee: TRUSTEE_W {
+                    pMultipleTrustee: std::ptr::null_mut(),
+                    MultipleTrusteeOperation: 0,
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_UNKNOWN,
+                    ptstrName: *sid as *mut u16,
+                },
+            });
+        }
         if entries.is_empty() {
             return Ok(false);
         }
@@ -648,7 +656,7 @@ pub unsafe fn allow_null_device(psid: *mut c_void) -> Result<()> {
             &[psid],
             FILE_GENERIC_READ | FILE_GENERIC_WRITE,
             /*require_all_bits*/ true,
-        ) {
+        )? {
             return Ok(());
         }
         let mut explicit: EXPLICIT_ACCESS_W = std::mem::zeroed();

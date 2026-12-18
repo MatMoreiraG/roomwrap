@@ -32,6 +32,7 @@ mod appcontainer;
 mod carve;
 mod desktop;
 mod loopback;
+mod object;
 mod proc_thread_attr;
 mod spawn;
 mod winutil;
@@ -53,36 +54,143 @@ use crate::policy::path_key;
 use appcontainer::Sid;
 use sha2::Digest;
 
-fn capability(profile: &str, kind: CapKind, path: &Path) -> Result<Sid, Error> {
-    Sid::capability(&capability_name(profile, kind, &path_key(path)))
+/// The capability for a rule: one per profile, kind of rule, path and
+/// object, so the grant left on an object that was moved away, or on one
+/// that was replaced, is never one a later run holds.
+fn capability(profile: &str, kind: CapKind, path: &Path, id: &object::Id) -> Result<Sid, Error> {
+    let key = format!("{}#{}", path_key(path), object::hex(id));
+    Sid::capability(&capability_name(profile, kind, &key))
 }
 
-/// Canonicalize the rules' paths, refusing missing paths and filesystem
-/// roots. For the same path the last rule wins.
-fn resolve_rules(policy: &Policy) -> Result<Vec<(PathBuf, Access)>, Error> {
+/// The objects a run's rules name, held open until the run is over.
+#[derive(Default)]
+struct Pins(std::collections::HashMap<PathBuf, object::Pinned>);
+
+impl Pins {
+    fn id(&self, path: &Path) -> &object::Id {
+        &self.0[path].id
+    }
+}
+
+/// Resolve the rules' paths to their spelling on disk, refusing missing
+/// paths and filesystem roots, and pin what they name. A rule on the same
+/// path as a later one, or under it, is dropped.
+fn resolve_rules(policy: &Policy) -> Result<(Vec<(PathBuf, Access)>, Pins), Error> {
     let mut out: Vec<(PathBuf, Access)> = Vec::new();
+    let mut pins = Pins::default();
     for rule in &policy.rules {
-        let canonical = dunce::canonicalize(&rule.path)
-            .map_err(|e| Error::InvalidPolicy(format!("{}: {e}", rule.path.display())))?;
+        let (canonical, pinned) = object::pin(&rule.path)
+            .map_err(|e| Error::InvalidPolicy(format!("{}: {e:#}", rule.path.display())))?;
         if canonical.parent().is_none() {
             return Err(Error::InvalidPolicy(format!(
                 "{}: refusing a filesystem root",
                 rule.path.display()
             )));
         }
-        out.retain(|(seen, _)| path_key(seen) != path_key(&canonical));
+        refuse_unreachable(&rule.path, &canonical)?;
+        pins.0.insert(canonical.clone(), pinned);
         out.push((canonical, rule.access));
     }
+    let mut remounts = Vec::new();
+    for (at, path) in &policy.remounts {
+        let (canonical, pinned) = object::pin(path)
+            .map_err(|e| Error::InvalidPolicy(format!("--remount-ro {}: {e:#}", path.display())))?;
+        refuse_unreachable(path, &canonical)?;
+        pins.0.insert(canonical.clone(), pinned);
+        remounts.push((*at, canonical));
+    }
+    let mut out = crate::policy::apply_remounts(out, remounts, contains)?;
+    // The command must not reach roomwrap's own state, where other runs keep
+    // their holds and saved permissions: a write there could make another
+    // run put a cut back early, and even a read handle could hold the lock
+    // every run takes. Hide it under any rule that reaches it.
+    let state = state_dir();
+    if state == Path::new(NO_STATE) {
+        return Err(Error::Setup(
+            "Windows did not give the user's profile folder, where roomwrap keeps its state".into(),
+        ));
+    }
+    if out
+        .iter()
+        .any(|(root, access)| *access != Access::Hidden && state_under(root, &state))
+    {
+        std::fs::create_dir_all(&state)
+            .map_err(|e| Error::Setup(format!("create {}: {e}", state.display())))?;
+        let (canonical, pinned) =
+            object::pin(&state).map_err(|e| Error::Setup(format!("{}: {e:#}", state.display())))?;
+        pins.0.insert(canonical.clone(), pinned);
+        out.push((canonical, Access::Hidden));
+    }
+    // A later rule wins over the ones it covers, as in bubblewrap.
+    let mut out = crate::policy::drop_covered(out, contains);
     // Shallow paths first, so inherited ACEs are in place before the deeper
     // rules add their own.
     out.sort_by_key(|(path, _)| path.components().count());
-    Ok(out)
+    Ok((out, pins))
 }
 
+/// Refuse a rule on a network path, which no app container can reach and
+/// whose name roomwrap can't match with the local one of the same folder,
+/// and a rule inside roomwrap's own state, where other runs keep their holds
+/// and saved permissions.
+fn refuse_unreachable(given: &Path, canonical: &Path) -> Result<(), Error> {
+    let text = canonical.to_string_lossy();
+    let local = text.starts_with(r"\\?\") && !text[4..].to_ascii_uppercase().starts_with(r"UNC\");
+    if text.starts_with(r"\\") && !local {
+        return Err(Error::InvalidPolicy(format!(
+            "{}: network paths are not supported; the command could not reach them",
+            given.display()
+        )));
+    }
+    let state = state_dir();
+    if state_under(&state, canonical) {
+        return Err(Error::InvalidPolicy(format!(
+            "{}: inside roomwrap's own state",
+            given.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Where roomwrap keeps state shared between runs of this user: under the
+/// profile folder Windows has for the account, found by the process's token
+/// rather than the environment, so every run of the user finds the same one
+/// whatever variables its caller set. If Windows can't say, a path nothing
+/// can be made in, so every run fails rather than keeping state apart.
+pub(crate) fn state_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| match winutil::profile_dir() {
+        Some(profile) => profile.join("AppData").join("Local").join("roomwrap"),
+        None => PathBuf::from(NO_STATE),
+    })
+    .clone()
+}
+
+/// `state_dir` when Windows can't give the user's profile folder.
+const NO_STATE: &str = r"\\?\roomwrap-state-unavailable";
+
+/// `path` in its spelling on disk; for a path not there yet, its parent's
+/// spelling and its name.
+fn on_disk(path: &Path) -> PathBuf {
+    dunce::canonicalize(path)
+        .or_else(|e| match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => dunce::canonicalize(parent).map(|p| p.join(name)),
+            _ => Err(e),
+        })
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether `path`, which may not exist yet, lies in `root`. Compared
+/// regardless of case, so a doubt counts as inside.
+fn state_under(root: &Path, path: &Path) -> bool {
+    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    lower(&on_disk(path)).starts_with(lower(&on_disk(root)))
+}
+
+/// Whether `path` is `root` or under it. Both are spelled as on disk, so
+/// names are compared exactly: a folder can be case-sensitive.
 fn contains(root: &Path, path: &Path) -> bool {
-    let root = path_key(root);
-    let path = path_key(path);
-    path == root || path.starts_with(&format!("{root}/"))
+    path.starts_with(root)
 }
 
 /// The access the deepest rule covering `path` gives, if any.
@@ -90,7 +198,7 @@ fn access_at(rules: &[(PathBuf, Access)], path: &Path) -> Option<Access> {
     rules
         .iter()
         .filter(|(root, _)| contains(root, path))
-        .max_by_key(|(root, _)| path_key(root).len())
+        .max_by_key(|(root, _)| root.components().count())
         .map(|(_, access)| *access)
 }
 
@@ -98,7 +206,7 @@ fn access_at(rules: &[(PathBuf, Access)], path: &Path) -> Option<Access> {
 fn writable_above(rules: &[(PathBuf, Access)], path: &Path) -> bool {
     let above: Vec<(PathBuf, Access)> = rules
         .iter()
-        .filter(|(root, _)| path_key(root) != path_key(path))
+        .filter(|(root, _)| root != path)
         .cloned()
         .collect();
     access_at(&above, path) == Some(Access::ReadWrite)
@@ -127,24 +235,49 @@ impl Drop for RunAcls {
     }
 }
 
+const ALL_APP_PACKAGES: &str = "S-1-15-2-1";
+const ALL_RESTRICTED_APP_PACKAGES: &str = "S-1-15-2-2";
+
 /// Cut hidden paths, and read-only paths under a writable rule, out of the
-/// ACEs they inherit for this run's capabilities.
-fn run_acls(rules: &[(PathBuf, Access)], caps: &[Sid]) -> Result<RunAcls, Error> {
-    let sids: Vec<*mut c_void> = caps.iter().map(Sid::as_ptr).collect();
+/// ACEs they inherit for the capabilities of the rules above them. A path's
+/// own capability stays, so a read-only path can still be read.
+fn run_acls(
+    rules: &[(PathBuf, Access)],
+    caps: &[(PathBuf, Sid)],
+    held: &[*mut c_void],
+    pins: &Pins,
+) -> Result<RunAcls, Error> {
+    // Grants to every app container would let this one in too, and so would
+    // grants to the capabilities every run holds.
+    let broad: Vec<Sid> = [ALL_APP_PACKAGES, ALL_RESTRICTED_APP_PACKAGES]
+        .iter()
+        .map(|sid| Sid::from_string(sid))
+        .collect::<Result<_, _>>()?;
     let mut acls = RunAcls::default();
     for (path, access) in rules {
         let needed = match access {
-            Access::Hidden => rules
-                .iter()
-                .any(|(root, _)| path_key(root) != path_key(path) && contains(root, path)),
+            // Even with no rule above it: what every app container may read
+            // must be cut too.
+            Access::Hidden => true,
             Access::ReadOnly => writable_above(rules, path),
             Access::ReadWrite => false,
         };
         if !needed {
             continue;
         }
-        if let Some(c) =
-            unsafe { carve::carve(path, &sids) }.map_err(|e| setup_error("cut off", path, e))?
+        let above: Vec<*mut c_void> = caps
+            .iter()
+            .filter(|(root, _)| root != path && contains(root, path))
+            .map(|(_, sid)| sid.as_ptr())
+            .collect();
+        let may_skip = above.is_empty();
+        let sids: Vec<*mut c_void> = above
+            .into_iter()
+            .chain(broad.iter().map(Sid::as_ptr))
+            .chain(held.iter().copied())
+            .collect();
+        if let Some(c) = unsafe { carve::carve(path, pins.id(path), &sids, may_skip) }
+            .map_err(|e| setup_error("cut off", path, e))?
         {
             acls.carves.push(c);
         }
@@ -154,13 +287,20 @@ fn run_acls(rules: &[(PathBuf, Access)], caps: &[Sid]) -> Result<RunAcls, Error>
 
 /// Put each rule's allow ACE in place and return the capabilities the
 /// container must hold. Hidden paths get no ACE and no capability.
-fn prepare(profile: &str, rules: &[(PathBuf, Access)]) -> Result<Vec<Sid>, Error> {
+fn prepare(
+    profile: &str,
+    rules: &[(PathBuf, Access)],
+    pins: &Pins,
+) -> Result<Vec<(PathBuf, Sid)>, Error> {
+    // Under the lock cuts are taken with, so a grant written here never
+    // puts back an ACL another run is cutting.
+    let _lock = carve::Lock::take().map_err(|e| Error::Setup(format!("lock: {e:#}")))?;
     let mut caps = Vec::new();
     for (path, access) in rules {
         if *access == Access::Hidden {
             continue;
         }
-        let sid = capability(profile, CapKind::of(*access), path)?;
+        let sid = capability(profile, CapKind::of(*access), path, pins.id(path))?;
         let is_dir = path.is_dir();
         let psid = sid.as_ptr();
         unsafe {
@@ -180,7 +320,7 @@ fn prepare(profile: &str, rules: &[(PathBuf, Access)]) -> Result<Vec<Sid>, Error
                 .map_err(|e| setup_error("grant read", path, e))?;
             }
         }
-        caps.push(sid);
+        caps.push((path.clone(), sid));
     }
     Ok(caps)
 }
@@ -196,33 +336,42 @@ struct Container {
 
 impl Container {
     fn create(policy: &Policy) -> Result<Self, Error> {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default();
-        let seed = format!("{}-{nanos}", std::process::id());
-        let digest = sha2::Sha256::digest(seed.as_bytes());
-        let run_id: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
         // With the network on, use a name `allow_loopback` may have exempted.
         let slot = match policy.network {
             Network::Allow => loopback::take_slot(),
             Network::Deny => None,
         };
-        let name = match &slot {
-            Some(slot) => {
-                // A profile left by a run that was killed: start clean.
-                appcontainer::delete_container(&slot.name)?;
-                slot.name.clone()
+        // A profile is only ever used by the run that made it: a name already
+        // taken is never reused, and only this run's profile is deleted.
+        for attempt in 0..8u32 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default();
+            let seed = format!("{}-{nanos}-{attempt}", std::process::id());
+            let digest = sha2::Sha256::digest(seed.as_bytes());
+            let run_id: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+            let name = match &slot {
+                Some(slot) => {
+                    // A profile left by a run that was killed: the slot is
+                    // held, so no other run uses it. Start clean.
+                    appcontainer::delete_container(&slot.name)?;
+                    slot.name.clone()
+                }
+                None => policy.container_name(&run_id),
+            };
+            if let Some(sid) = Sid::new_container(&name)? {
+                return Ok(Self {
+                    name,
+                    run_id,
+                    sid,
+                    _slot: slot,
+                });
             }
-            None => policy.container_name(&run_id),
-        };
-        let sid = Sid::container(&name)?;
-        Ok(Self {
-            name,
-            run_id,
-            sid,
-            _slot: slot,
-        })
+        }
+        Err(Error::Setup(
+            "could not make an app container of the run's own".to_string(),
+        ))
     }
 }
 
@@ -245,7 +394,7 @@ pub(crate) fn disallow_loopback() -> Result<(), Error> {
     loopback::set_exemption(false)
 }
 
-fn system_root() -> PathBuf {
+pub(crate) fn system_root() -> PathBuf {
     std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
@@ -282,14 +431,11 @@ fn working_dir(command: &Command, rules: &[(PathBuf, Access)]) -> Result<PathBuf
 const NUL_CAPABILITY: &str = "roomwrap.device.nul";
 
 pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error> {
-    let rules = resolve_rules(policy)?;
+    let (rules, pins) = resolve_rules(policy)?;
     let cwd = working_dir(command, &rules)?;
     let container = Container::create(policy)?;
-    let rule_caps = prepare(&policy.profile, &rules)?;
-    let acls = run_acls(&rules, &rule_caps)?;
-
+    let rule_caps = prepare(&policy.profile, &rules, &pins)?;
     let nul = Sid::capability(NUL_CAPABILITY)?;
-    unsafe { acl::allow_null_device(nul.as_ptr()) }.map_err(|e| Error::Setup(format!("{e:#}")))?;
     let network: Vec<Sid> = match policy.network {
         Network::Allow => appcontainer::NETWORK_CAPABILITIES
             .iter()
@@ -297,7 +443,14 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
             .collect::<Result<_, _>>()?,
         Network::Deny => Vec::new(),
     };
-    let mut caps: Vec<*mut c_void> = rule_caps.iter().map(Sid::as_ptr).collect();
+    let held: Vec<*mut c_void> = std::iter::once(nul.as_ptr())
+        .chain(network.iter().map(Sid::as_ptr))
+        .chain(std::iter::once(container.sid.as_ptr()))
+        .collect();
+    let acls = run_acls(&rules, &rule_caps, &held, &pins)?;
+
+    unsafe { acl::allow_null_device(nul.as_ptr()) }.map_err(|e| Error::Setup(format!("{e:#}")))?;
+    let mut caps: Vec<*mut c_void> = rule_caps.iter().map(|(_, sid)| sid.as_ptr()).collect();
     caps.push(nul.as_ptr());
     caps.extend(network.iter().map(Sid::as_ptr));
 
@@ -309,7 +462,7 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
         Desktop::Shared => None,
     };
 
-    let env = command.environment(std::env::vars().collect());
+    let env = command.environment(std::env::vars_os().collect());
     let code = unsafe {
         spawn::run_in_container(
             container.sid.as_ptr(),
@@ -318,25 +471,49 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
             &cwd,
             &env,
             desktop.as_mut().map(desktop::PrivateDesktop::name),
+            policy.new_session,
         )
     };
     drop(desktop);
     drop(acls);
     drop(container);
+    drop(pins);
     code
 }
 
 pub(crate) fn revoke(policy: &Policy) -> Result<(), Error> {
     let mut failures = Vec::new();
-    for rule in &policy.rules {
-        let path = dunce::canonicalize(&rule.path).unwrap_or_else(|_| rule.path.clone());
-        if !path.exists() {
-            continue;
-        }
-        let result = capability(&policy.profile, CapKind::of(rule.access), &path).and_then(|sid| {
-            unsafe { acl::remove_explicit_aces(&path, sid.as_ptr()) }
-                .map_err(|e| Error::Setup(format!("{}: {e:#}", path.display())))
-        });
+    // A remount leaves a read-only grant, as a read-only rule does.
+    let rules = policy
+        .rules
+        .iter()
+        .map(|rule| (&rule.path, rule.access))
+        .chain(
+            policy
+                .remounts
+                .iter()
+                .map(|(_, path)| (path, Access::ReadOnly)),
+        );
+    for (rule_path, access) in rules {
+        let (path, pinned) = match object::pin(rule_path) {
+            Ok(pinned) => pinned,
+            // Only a path that is really not there is skipped.
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                continue;
+            }
+            Err(e) => {
+                failures.push(format!("{}: {e:#}", rule_path.display()));
+                continue;
+            }
+        };
+        let result =
+            capability(&policy.profile, CapKind::of(access), &path, &pinned.id).and_then(|sid| {
+                unsafe { acl::remove_explicit_aces(&path, sid.as_ptr()) }
+                    .map_err(|e| Error::Setup(format!("{}: {e:#}", path.display())))
+            });
         if let Err(e) = result {
             failures.push(e.to_string());
         }
@@ -355,8 +532,19 @@ mod tests {
     #[test]
     fn contains_matches_whole_components() {
         assert!(contains(Path::new(r"C:\repo"), Path::new(r"C:\repo")));
-        assert!(contains(Path::new(r"C:\repo"), Path::new(r"C:\Repo\.git")));
+        assert!(contains(Path::new(r"C:\repo"), Path::new(r"C:\repo\.git")));
+        // Paths are spelled as on disk by then, and a folder can be
+        // case-sensitive, so other spellings are other paths.
+        assert!(!contains(Path::new(r"C:\repo"), Path::new(r"C:\Repo\.git")));
         assert!(!contains(Path::new(r"C:\repo"), Path::new(r"C:\repo2")));
+    }
+
+    #[test]
+    fn roomwraps_state_counts_as_under_any_spelling_of_its_parents() {
+        let state = Path::new(r"C:\Users\Me\AppData\Local\roomwrap");
+        assert!(state_under(Path::new(r"C:\Users\me"), state));
+        assert!(state_under(Path::new(r"C:\Users\Me\AppData\Local"), state));
+        assert!(!state_under(Path::new(r"C:\Users\Me\Documents"), state));
     }
 
     #[test]

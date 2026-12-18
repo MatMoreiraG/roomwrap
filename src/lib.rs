@@ -2,10 +2,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! roomwrap runs a command confined on Windows, in the spirit of
+//! roomwrap runs a command confined on Windows and macOS, in the spirit of
 //! [bubblewrap](https://github.com/containers/bubblewrap) on Linux.
 //!
-//! The command runs in a Windows app container. Like a fresh bubblewrap
+//! On Windows the command runs in an app container; on macOS, under a
+//! Seatbelt profile made for the run. What follows describes Windows; the
+//! README says where macOS differs.
+//!
+//! On Windows, the command runs in an app container. Like a fresh bubblewrap
 //! sandbox it starts with access to none of the user's files: it can read
 //! and write only what the [`Policy`] binds, it can be kept off the network,
 //! its windows go to a desktop of its own, away from the user's windows and
@@ -23,10 +27,10 @@
 //! # Ok::<(), roomwrap::Error>(())
 //! ```
 //!
-//! On other platforms the API compiles but [`run`] returns
-//! [`Error::Unsupported`]; use bubblewrap there.
+//! On Linux the API compiles but [`run`] returns [`Error::Unsupported`]; use
+//! bubblewrap there.
 
-// Off Windows only the API surface is compiled; the backend helpers go unused.
+// Off Windows the Windows-only helpers go unused.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod error;
@@ -52,9 +56,7 @@ pub type ExitCode = u32;
 /// exits, any processes it left behind are killed. Returns its exit code.
 pub fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error> {
     policy.validate()?;
-    if command.argv.is_empty() || command.argv[0].is_empty() {
-        return Err(Error::InvalidPolicy("no command given".to_string()));
-    }
+    command.validate()?;
     sys::run(policy, command)
 }
 
