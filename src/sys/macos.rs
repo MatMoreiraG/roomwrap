@@ -343,7 +343,15 @@ fn kill_with_group(pid: libc::pid_t, my_session: libc::pid_t) {
         let session = libc::getsid(pid);
         let group = libc::getpgid(pid);
         if session > 1 && my_session > 0 && session != my_session && group > 1 {
-            libc::killpg(group, libc::SIGKILL);
+            // A child joins its parent's group in the same step that forks
+            // it, so the group is never empty while a chain of forks goes on:
+            // kill until there is no one left to kill.
+            for _ in 0..100_000 {
+                if libc::killpg(group, libc::SIGKILL) != 0 {
+                    break;
+                }
+                std::thread::yield_now();
+            }
         }
         libc::kill(pid, libc::SIGKILL);
     }

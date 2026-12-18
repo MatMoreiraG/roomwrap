@@ -1355,6 +1355,15 @@ fn the_controlling_terminal_is_not_reachable_through_dev_tty() {
     let (ctty_master, ctty_slave, _) = rt2_openpty();
     // The terminal roomwrap's input is on.
     let (in_master, in_slave, _) = rt2_openpty();
+    // No echo: an exiting session leader waits for its terminal's output to
+    // be read, and nothing here reads the echo until roomwrap is done.
+    // SAFETY: termios of our own pty, into our own buffer.
+    unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        libc::tcgetattr(ctty_slave, &mut t);
+        t.c_lflag &= !(libc::ECHO | libc::ECHONL);
+        libc::tcsetattr(ctty_slave, libc::TCSANOW, &t);
+    }
     let typed = b"rt4-ctty-typed\n";
     // SAFETY: writing our buffer to our master.
     unsafe { libc::write(ctty_master, typed.as_ptr().cast(), typed.len()) };
