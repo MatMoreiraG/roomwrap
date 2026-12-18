@@ -307,12 +307,17 @@ On macOS:
   roomwrap, which stops passing it on once the command ends. It never
   reaches your other terminals.
 - **Runs can signal each other's processes.** Seatbelt lets a process
-  signal those under the same profile, and runs with the same options get
-  the same profile, so one run's command can stop or kill another's.
+  signal those in the same sandbox, and that takes in other runs'
+  processes too, so one run's command can stop or kill another's.
 - **What the command leaves running is killed by a sweep** once it ends,
-  not by the kernel, as there is no PID namespace. A process made to
-  outrun it, forking as fast as it can, might get through; the end-to-end
-  tests try forking chains, new groups and new sessions.
+  not by the kernel, as there is no PID namespace. The end-to-end tests
+  check forking chains, new groups and new sessions. One case gets
+  through: a chain of forks where each link starts a session of its own
+  and lives a few microseconds outruns the sweep (the test for it is kept,
+  ignored). What gets through still runs under the run's profile, with
+  the same files and network, but it outlives the run; without
+  `--new-session` it also keeps the run's terminal, so pass
+  `--new-session` when the command can't be trusted.
 - **If roomwrap itself is killed**, what the command left running is not:
   the sweep that kills it runs in roomwrap. bubblewrap without
   `--unshare-pid` leaves it too.
