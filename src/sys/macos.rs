@@ -78,6 +78,9 @@ struct Relays {
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
+/// How long the output relays go on once the command has ended.
+const DRAIN: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Wait up to 50 ms for `fd` to be readable.
 fn readable(fd: libc::c_int) -> bool {
     let mut poll = libc::pollfd {
@@ -143,14 +146,22 @@ impl Relays {
         let (reader, writer) = std::io::pipe()?;
         let done = self.done.clone();
         self.threads.push(std::thread::spawn(move || {
+            // Once the run is over, what is left in the pipe for a moment
+            // and then nothing more: a leftover that keeps writing can
+            // neither hold roomwrap up nor reach the terminal after it.
+            let mut until = None;
             loop {
-                let ready = readable(reader.as_raw_fd());
-                if ready && copy_once(reader.as_raw_fd(), fd) {
-                    continue;
+                if until.is_none() && done.load(Ordering::SeqCst) {
+                    until = Some(std::time::Instant::now() + DRAIN);
                 }
-                // Once the run is over, what is left in the pipe and then
-                // nothing more: a leftover's writes go nowhere.
-                if ready || done.load(Ordering::SeqCst) {
+                if until.is_some_and(|t| std::time::Instant::now() >= t) {
+                    break;
+                }
+                let ready = readable(reader.as_raw_fd());
+                if ready && !copy_once(reader.as_raw_fd(), fd) {
+                    break;
+                }
+                if !ready && until.is_some() {
                     break;
                 }
             }
@@ -170,19 +181,25 @@ impl Relays {
 /// Whether roomwrap's controlling terminal, the one `/dev/tty` opens, is
 /// the terminal its standard input is on.
 fn controls_input() -> bool {
-    // SAFETY: open and fstat into our own buffers; the fd is closed.
+    // The kernel's record of the controlling terminal: a stat of /dev/tty
+    // shows /dev/tty itself, not the terminal it stands for.
+    // SAFETY: proc_pidinfo and fstat fill our own, correctly sized buffers.
     unsafe {
-        let fd = libc::open(c"/dev/tty".as_ptr(), libc::O_RDONLY | libc::O_NOCTTY);
-        if fd < 0 {
-            return false;
-        }
-        let mut tty: libc::stat = std::mem::zeroed();
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let got = libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        );
         let mut input: libc::stat = std::mem::zeroed();
-        let same = libc::fstat(fd, &mut tty) == 0
+        got == size
+            && info.e_tdev != u32::MAX
+            && info.e_tdev != 0
             && libc::fstat(libc::STDIN_FILENO, &mut input) == 0
-            && tty.st_rdev == input.st_rdev;
-        libc::close(fd);
-        same
+            && input.st_rdev as u32 == info.e_tdev
     }
 }
 
@@ -220,6 +237,11 @@ unsafe extern "C" {
 const SANDBOX_FILTER_NONE: libc::c_int = 0;
 const SANDBOX_FILTER_PATH: libc::c_int = 1;
 const SANDBOX_CHECK_NO_REPORT: libc::c_int = 0x4000_0000;
+
+/// How many of the mark's checks a process passes before it is stopped
+/// while the rest are checked: enough that another run's pattern, random
+/// too, matches them about once in 65,000 runs.
+const QUICK_CHECKS: usize = 16;
 
 /// Whether `pid` runs under this run's profile (see `seatbelt::RunMark`).
 fn in_run(pid: libc::pid_t, mark: &[(CString, bool)]) -> bool {
@@ -297,7 +319,8 @@ fn kill_leftovers(mark: &seatbelt::RunMark, session: Option<libc::pid_t>) {
     let (me, my_session) = unsafe { (libc::getpid(), libc::getsid(0)) };
     let mut pids: Vec<libc::pid_t> = vec![0; 8192];
     // First the run's own session, when it has one: a cheap test, so the
-    // list is gone through again and again, the newest processes first,
+    // list is gone through again and again (the kernel lists the newest
+    // processes first),
     // until it has stayed empty for a while. A chain of forks lives a few
     // microseconds per link, too short for the slower test below.
     if let Some(session) = session {
@@ -307,7 +330,7 @@ fn kill_leftovers(mark: &seatbelt::RunMark, session: Option<libc::pid_t>) {
                 break;
             };
             let mut found = false;
-            for &pid in pids[..n].iter().rev() {
+            for &pid in &pids[..n] {
                 // SAFETY: getsid has no preconditions.
                 if pid > 1 && pid != me && unsafe { libc::getsid(pid) } == session {
                     kill_with_group(pid, my_session);
@@ -324,19 +347,39 @@ fn kill_leftovers(mark: &seatbelt::RunMark, session: Option<libc::pid_t>) {
             }
         }
     }
+    let quick = &checks[..checks.len().min(QUICK_CHECKS)];
     let mut quiet = 0;
     for _ in 0..400 {
         let Some(n) = list_pids(&mut pids) else {
             return;
         };
-        // Each one killed as soon as it is found.
+        // The kernel lists the newest processes first, so the link a chain
+        // of forks is on is checked first. Each one found is stopped at
+        // once, so it can't fork while the rest of the mark is checked,
+        // then killed.
         let mut found = false;
-        for &pid in pids[..n].iter().rev() {
+        for &pid in &pids[..n] {
+            if pid <= 1 || pid == me {
+                continue;
+            }
             // SAFETY: getsid has no preconditions.
-            let in_session = session.is_some_and(|s| unsafe { libc::getsid(pid) } == s);
-            if pid > 1 && pid != me && (in_session || in_run(pid, &checks)) {
+            if session.is_some_and(|s| unsafe { libc::getsid(pid) } == s) {
                 kill_with_group(pid, my_session);
                 found = true;
+                continue;
+            }
+            if !in_run(pid, quick) {
+                continue;
+            }
+            let was_stopped = stopped(pid);
+            // SAFETY: a process that passed the first checks of the mark.
+            unsafe { libc::kill(pid, libc::SIGSTOP) };
+            if in_run(pid, &checks) {
+                kill_with_group(pid, my_session);
+                found = true;
+            } else if !was_stopped {
+                // SAFETY: the same process, which we stopped.
+                unsafe { libc::kill(pid, libc::SIGCONT) };
             }
         }
         if found {
@@ -350,6 +393,40 @@ fn kill_leftovers(mark: &seatbelt::RunMark, session: Option<libc::pid_t>) {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     eprintln!("roomwrap: warning: processes of the command were still starting after it ended");
+}
+
+/// Whether `pid` is stopped already.
+fn stopped(pid: libc::pid_t) -> bool {
+    // SAFETY: proc_pidinfo fills our own, correctly sized buffer.
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) == size
+            && info.pbi_status == libc::SSTOP
+    }
+}
+
+/// Waits for `pid` to end, leaving it to be reaped later.
+fn wait_unreaped(pid: libc::pid_t) -> io::Result<()> {
+    loop {
+        // SAFETY: waitid fills our own siginfo.
+        let r = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if r == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
 }
 
 /// Every pid, into `pids`, grown as needed; how many, or None on an error.
@@ -948,25 +1025,33 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
         Ok(watch) => watch,
         Err(e) => {
             kill_target(target, libc::SIGKILL);
-            let _ = process.wait();
-            kill_leftovers(&mark, own_group.then_some(pid));
+            let _ = wait_unreaped(pid);
             relays.finish();
+            kill_leftovers(&mark, own_group.then_some(pid));
+            drop(registered);
+            let _ = process.wait();
             return Err(Error::Setup(format!("watching roomwrap's parent: {e}")));
         }
     };
 
-    let status = process.wait();
-    if own_group || status.is_err() {
+    // The command stays unreaped until the end, so its pid, and with it
+    // the ids of its process group and session, can't go to a process
+    // outside the run while roomwrap still signals them.
+    let waited = wait_unreaped(pid);
+    if own_group || waited.is_err() {
         // Whatever the command left running goes with it, and a command
         // roomwrap can no longer wait for is stopped.
         kill_target(target, libc::SIGKILL);
     }
+    // What the command wrote goes out, and nothing after: what the user
+    // types from now on reaches no process of the run.
+    relays.finish();
     // And whatever left the group, or the session: nothing of the run
     // outlives it.
     kill_leftovers(&mark, own_group.then_some(pid));
-    relays.finish();
     drop(watch);
     drop(registered);
+    let status = process.wait();
     drop(temp);
     let status = status.map_err(|e| Error::Spawn(format!("waiting for the command: {e}")))?;
     let code = match (status.code(), status.signal()) {

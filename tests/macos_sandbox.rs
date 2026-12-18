@@ -1346,6 +1346,65 @@ fn a_forking_leftover_cannot_read_the_terminal_after_the_run() {
 /// one's controlling terminal), which the user's shell runs outside the
 /// sandbox. README: "The command may read only the terminal its input is
 /// on", and per-tty rules keep a terminal it may not read write-only.
+/// A chain of forks in C, each link in a new session of its own: fast
+/// links, out of reach of the run's session and of any one process group.
+const RT5_SETSID_CHAIN: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    const char *tmp = getenv("TMPDIR");
+    struct stat st;
+    if (argc < 2 || !tmp) return 2;
+    if (fork() > 0) { usleep(300000); return 0; }
+    close(1); close(2);
+    time_t end = time(0) + 10;
+    while (stat(tmp, &st) == 0 && time(0) < end) {
+        if (fork() > 0) _exit(0);
+        setsid();
+    }
+    usleep(300000);
+    FILE *f = fopen(argv[1], "a");
+    if (f) { fputs("rt5-survived\n", f); fclose(f); }
+    return 0;
+}
+"#;
+
+/// ATTACK (round 5): outrun the sweep with a chain of forks where every
+/// link starts a session of its own, so neither the run's session nor a
+/// process group holds it, and each link lives only microseconds.
+#[test]
+fn a_chain_of_new_sessions_is_still_killed() {
+    let fx = Fixture::new("rt5-setsid-chain");
+    let source = fx.path("work/chain.c");
+    let program = fx.path("work/chain");
+    fs::write(&source, RT5_SETSID_CHAIN).unwrap();
+    let cc = Command::new("/usr/bin/cc")
+        .arg("-O2")
+        .arg("-o")
+        .arg(&program)
+        .arg(&source)
+        .output()
+        .expect("run cc");
+    assert!(
+        cc.status.success(),
+        "cc failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let marker = fx.path("work/rt5-survivor.txt");
+    let mut rw = in_work(&fx, &[]);
+    rw.arg("--").arg(&program).arg(&marker);
+    rw.stdin(std::process::Stdio::null());
+    let out = rw.output().expect("run roomwrap");
+    show("setsid chain", &out);
+    assert!(
+        !rt4_wait_for(&marker, 13),
+        "a chain of new sessions outlived the run and wrote in its bind"
+    );
+}
+
 #[test]
 fn the_controlling_terminal_is_not_reachable_through_dev_tty() {
     use std::os::fd::FromRawFd;

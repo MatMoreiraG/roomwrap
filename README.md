@@ -98,7 +98,7 @@ roomwrap's own options:
 | Option | |
 |---|---|
 | `--hide PATH` | Same as `--tmpfs PATH` |
-| `--share-desktop` | Start the command on your desktop: its windows show up, and it can see your windows and use your clipboard. Without it, the command gets a window station and desktop of its own on Windows, and no window server or pasteboard on macOS, like a bubblewrap sandbox without the X11 or Wayland socket. On macOS it opens every system service to the command |
+| `--share-desktop` | Start the command on your desktop: its windows show up, and it can see your windows and use your clipboard. Without it, the command gets a window station and desktop of its own on Windows, and no window server or pasteboard on macOS, like a bubblewrap sandbox without the X11 or Wayland socket. On macOS it opens every system service to the command, so it can start programs outside the sandbox (`open`, Terminal) that nothing of roomwrap confines or ends |
 | `--profile NAME` | Windows: scope of the grants (default `default`); give each app its own. Accepted and unused on macOS |
 | `--revoke` | Windows: with the same path options and no command, remove the ACL entries runs left on those paths, then exit. On macOS runs leave nothing behind, so it only checks the paths |
 | `--allow-loopback` | Windows: alone, as an administrator, once: let commands with the network on reach `localhost` (see below). Nothing to do on macOS |
@@ -301,9 +301,18 @@ On macOS:
   other processes but cannot signal or inspect yours.
 - **In a terminal, without `--new-session`, the command shares it**, as with
   bwrap: it stays in the terminal's process group, so it can read the
-  terminal and type into it. With `--new-session`, or input from a pipe or
-  file, it gets a session of its own. It never reaches your other
-  terminals.
+  terminal and type into it. With `--new-session`, input from a pipe or
+  file, or a terminal that is not roomwrap's own, it gets a session of its
+  own, and what it reads from and writes to the terminal goes through
+  roomwrap, which stops passing it on once the command ends. It never
+  reaches your other terminals.
+- **Runs can signal each other's processes.** Seatbelt lets a process
+  signal those under the same profile, and runs with the same options get
+  the same profile, so one run's command can stop or kill another's.
+- **What the command leaves running is killed by a sweep** once it ends,
+  not by the kernel, as there is no PID namespace. A process made to
+  outrun it, forking as fast as it can, might get through; the end-to-end
+  tests try forking chains, new groups and new sessions.
 - **If roomwrap itself is killed**, what the command left running is not:
   the sweep that kills it runs in roomwrap. bubblewrap without
   `--unshare-pid` leaves it too.
