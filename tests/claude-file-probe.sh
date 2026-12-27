@@ -45,8 +45,15 @@ case_run() {  # name, sandboxed (yes/no), with file (yes/no)
   [ -f "$A/.credentials.json" ] && echo "login file $( [ "$file" = yes ] && [ "$(shasum "$A/.credentials.json" | cut -c1-12)" = "$before" ] && echo unchanged || echo new-or-changed)"
   echo "keychain items: $(security dump-keychain "$KC" 2>/dev/null | grep -o '"svce"<blob>="[^"]*"' | sort -u | tr '\n' ' ')"
 }
-case_run in-sandbox-no-file   yes no
+# Every file call of the sandboxed Claude, to find what the denied fchmod is on.
+sudo fs_usage -w -f filesys claude.exe > /tmp/fs.log 2>&1 & FS=$!
+sleep 2
 case_run in-sandbox-with-file yes yes
+sleep 1; sudo kill $FS 2>/dev/null; sleep 1
+echo "== fchmod and chmod calls"
+grep -E 'fchmod|chmod|fchown' /tmp/fs.log | sed -E 's/ +/ /g' | cut -c1-220 | head -20
+echo "== failed calls"
+grep -E '\[ *1\]|EPERM|\[ *13\]' /tmp/fs.log | sed -E 's/ +/ /g' | cut -c1-220 | head -25
 
 
 echo "== sandbox denials from claude"
