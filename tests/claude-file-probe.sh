@@ -47,4 +47,10 @@ case_run() {  # name, sandboxed (yes/no), with file (yes/no)
 }
 case_run in-sandbox-no-file   yes no
 case_run in-sandbox-with-file yes yes
+
+
+echo "== sandbox denials from claude"
+sleep 2
+log show --last 3m --style compact --predicate 'eventMessage CONTAINS "Sandbox:" AND eventMessage CONTAINS "claude"' 2>/dev/null \
+  | grep -o -E 'deny\(1\) [a-z*-]+ [^ ]+' | sort | uniq -c | sort -rn | head -30
 security delete-keychain "$KC"
