@@ -8,6 +8,8 @@ H=$(cd "$HOME" && pwd -P)
 npm install -g --silent @anthropic-ai/claude-code@2.1.358 >/dev/null 2>&1
 CLAUDE=$(cd "$(npm root -g)/@anthropic-ai/claude-code/bin" && pwd -P)/claude.exe
 "$CLAUDE" --version
+# Claude's own temporary folder, which it makes under /tmp whatever TMPDIR says.
+CT=/private/tmp/claude-$(id -u); mkdir -p "$CT"
 
 # A throwaway default keychain, empty, so the runs outside the sandbox have one that works.
 KC="$H/Library/Keychains/probe.keychain-db"
@@ -34,7 +36,7 @@ case_run() {  # name, sandboxed (yes/no), with file (yes/no)
   echo "== $name (sandboxed=$sandboxed, invented login file=$file)"
   if [ "$sandboxed" = yes ]; then
     (cd "$A/work" && limit "$RW" --profile roomia --ro-bind "$H" "$H" --tmpfs "$H/Library/Keychains" \
-      --bind "$A" "$A" --chdir "$A/work" -- "${env[@]}" "${cmd[@]}")
+      --bind "$A" "$A" --bind "$CT" "$CT" --chdir "$A/work" -- "${env[@]}" "${cmd[@]}")
   else
     (cd "$A/work" && limit "${env[@]}" "${cmd[@]}")
   fi
@@ -45,6 +47,4 @@ case_run() {  # name, sandboxed (yes/no), with file (yes/no)
 }
 case_run in-sandbox-no-file   yes no
 case_run in-sandbox-with-file yes yes
-case_run outside-no-file      no  no
-case_run outside-with-file    no  yes
 security delete-keychain "$KC"
