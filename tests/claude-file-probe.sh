@@ -31,12 +31,12 @@ case_run() {  # name, sandboxed (yes/no), with file (yes/no)
   local A="$H/probe-$name"; rm -rf "$A"; mkdir -p "$A/tmp" "$A/work"; A=$(cd "$A" && pwd -P)
   [ "$file" = yes ] && fake "$A" && before=$(shasum "$A/.credentials.json" | cut -c1-12)
   OUT="$A.out"
-  local env=(env CLAUDE_CONFIG_DIR="$A" TMPDIR="$A/tmp/" HOME="$H")
+  local env=(env CLAUDE_CONFIG_DIR="$A" TMPDIR="$A/tmp/" CLAUDE_CODE_TMPDIR="$A/tmp" HOME="$H")
   local cmd=("$CLAUDE" -p "say hi" --max-turns 1)
   echo "== $name (sandboxed=$sandboxed, invented login file=$file)"
   if [ "$sandboxed" = yes ]; then
     (cd "$A/work" && limit "$RW" --profile roomia --ro-bind "$H" "$H" --tmpfs "$H/Library/Keychains" \
-      --bind "$A" "$A" --bind "$CT" "$CT" --chdir "$A/work" -- "${env[@]}" "${cmd[@]}")
+      --bind "$A" "$A" --chdir "$A/work" -- "${env[@]}" "${cmd[@]}")
   else
     (cd "$A/work" && limit "${env[@]}" "${cmd[@]}")
   fi
@@ -48,14 +48,15 @@ case_run() {  # name, sandboxed (yes/no), with file (yes/no)
 # Every file call of the sandboxed Claude, to find what the denied fchmod is on.
 sudo fs_usage -w -f filesys claude.exe > /tmp/fs.log 2>&1 & FS=$!
 sleep 2
+case_run in-sandbox-no-file   yes no
 case_run in-sandbox-with-file yes yes
 sleep 1; sudo kill $FS 2>/dev/null; sleep 1
 echo "== fchmod and chmod calls"
-grep -E 'fchmod|chmod|fchown' /tmp/fs.log | sed -E 's/ +/ /g' | cut -c1-220 | head -20
+sed -E 's/ +/ /g' /tmp/fs.log > /tmp/fs2.log; grep -E 'fchmod|chmod|fchown' /tmp/fs2.log | sed -E 's/ +/ /g' | cut -c1-220 | head -20
 echo "== the main process's calls before its failed fchmod"
-pid=$(grep -E 'fchmod F=[0-9]+ \[ *1\]' /tmp/fs.log | head -1 | grep -o 'claude.exe\.[0-9]*' | cut -d. -f2)
-fail=$(grep -n -E 'fchmod F=[0-9]+ \[ *1\]' /tmp/fs.log | head -1 | cut -d: -f1)
-head -n "$fail" /tmp/fs.log | grep "claude.exe.$pid" | grep -v -E 'stat64|getattrlist|lstat|access' | tail -25 | sed -E 's/ +/ /g' | cut -c1-240
+pid=$(grep -E 'fchmod F=[0-9]+ \[ ?1\]' /tmp/fs2.log | head -1 | grep -o 'claude.exe\.[0-9]*' | cut -d. -f2)
+fail=$(grep -n -E 'fchmod F=[0-9]+ \[ ?1\]' /tmp/fs2.log | head -1 | cut -d: -f1)
+[ -n "$fail" ] && head -n "$fail" /tmp/fs2.log | grep "claude.exe.$pid" | grep -v -E 'stat64|getattrlist|lstat|access' | tail -25 | sed -E 's/ +/ /g' | cut -c1-240
 echo "== failed calls"
 grep -E '\[ *1\]|EPERM|\[ *13\]' /tmp/fs.log | sed -E 's/ +/ /g' | cut -c1-220 | head -25
 
