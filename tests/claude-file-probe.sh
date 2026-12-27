@@ -52,6 +52,10 @@ case_run in-sandbox-with-file yes yes
 sleep 1; sudo kill $FS 2>/dev/null; sleep 1
 echo "== fchmod and chmod calls"
 grep -E 'fchmod|chmod|fchown' /tmp/fs.log | sed -E 's/ +/ /g' | cut -c1-220 | head -20
+echo "== the main process's calls before its failed fchmod"
+pid=$(grep -E 'fchmod F=[0-9]+ \[ *1\]' /tmp/fs.log | head -1 | grep -o 'claude.exe\.[0-9]*' | cut -d. -f2)
+fail=$(grep -n -E 'fchmod F=[0-9]+ \[ *1\]' /tmp/fs.log | head -1 | cut -d: -f1)
+head -n "$fail" /tmp/fs.log | grep "claude.exe.$pid" | grep -v -E 'stat64|getattrlist|lstat|access' | tail -25 | sed -E 's/ +/ /g' | cut -c1-240
 echo "== failed calls"
 grep -E '\[ *1\]|EPERM|\[ *13\]' /tmp/fs.log | sed -E 's/ +/ /g' | cut -c1-220 | head -25
 
