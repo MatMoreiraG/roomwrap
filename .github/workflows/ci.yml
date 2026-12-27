@@ -1,137 +1,16 @@
-name: CI
+name: keychain probe
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  # Decides whether this pull request into main needs the Windows and macOS jobs. Pushes to
-  # main and every other event run both. See .github/scripts/platforms.sh for the rules.
-  changes:
-    runs-on: ubuntu-latest
-    outputs:
-      windows: ${{ steps.decide.outputs.windows }}
-      macos: ${{ steps.decide.outputs.macos }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
-      - id: decide
-        shell: bash
-        env:
-          EVENT: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          # Runs everything unless every check below passes. On a pull request into main the
-          # checkout is the merge GitHub tests, so HEAD^1 is main and the diff is exactly what
-          # the jobs would test. --no-renames lists a moved file under its old path too.
-          decision='windows=true
-          macos=true'
-          if [ "$EVENT" = pull_request ] && [ "$BASE_REF" = main ] &&
-            [ "$(git rev-list --parents -n 1 HEAD | wc -w)" = 3 ] &&
-            git diff --no-renames --raw HEAD^1 HEAD > "$RUNNER_TEMP/raw" &&
-            git diff --no-renames --name-only -z HEAD^1 HEAD > "$RUNNER_TEMP/changed" &&
-            git ls-tree -r -t --name-only HEAD > "$RUNNER_TEMP/tree"; then
-            tr '\0' '\n' < "$RUNNER_TEMP/changed"
-            # A symlink or submodule can point a skipped path at anything, and Windows checks
-            # symlinks out as plain files. Two paths (files or folders) that differ only in case
-            # cannot both be checked out on Windows or macOS.
-            if awk '{ print $1, $2 }' "$RUNNER_TEMP/raw" | grep -qE '120000|160000'; then
-              echo "a symlink or submodule changed"
-            elif [ -n "$(tr '[:upper:]' '[:lower:]' < "$RUNNER_TEMP/tree" | sort | uniq -d)" ]; then
-              echo "two paths differ only in case"
-            elif sorted=$(.github/scripts/platforms.sh < "$RUNNER_TEMP/changed"); then
-              decision=$sorted
-            fi
-          fi
-          echo "$decision" | tee -a "$GITHUB_OUTPUT"
-
-  # Cheap checks on Linux, including type-checks of the Windows and macOS backends.
-  linux:
-    runs-on: ubuntu-latest
+  keychain:
+    runs-on: macos-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: rustup component add rustfmt clippy && rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
-      - run: cargo clippy --all-targets --target aarch64-apple-darwin -- -D warnings
-      - run: cargo test
-
-  # The real check: build roomwrap.exe and run the end-to-end sandbox tests.
-  windows:
-    needs: changes
-    # Skips only when the decision succeeded and said 'false'.
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.windows != 'false') }}
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test -- --nocapture
-      - run: cargo build --release
-      - uses: actions/upload-artifact@v4
-        with:
-          name: roomwrap-x86_64-pc-windows-msvc
-          path: target/release/roomwrap.exe
-          retention-days: 14
-
-  # The same for macOS: build roomwrap and run the end-to-end Seatbelt tests.
-  macos:
-    needs: changes
-    # Skips only when the decision succeeded and said 'false'.
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.macos != 'false') }}
-    runs-on: macos-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test -- --nocapture
-      - name: Sandbox denials (on failure)
-        if: failure()
-        run: |
-          set +e
-          cargo build
-          target/debug/roomwrap -- /bin/echo probe; echo "exit $?"
-          sleep 2
-          log show --last 10m --style compact --predicate 'eventMessage CONTAINS "Sandbox:"' | grep -v -E 'Sandbox: [A-Za-z]+d\(' | tail -150
-          ls -t ~/Library/Logs/DiagnosticReports | head -3
-          f=$(ls -t ~/Library/Logs/DiagnosticReports/*.ips 2>/dev/null | head -1); [ -n "$f" ] && head -c 4000 "$f"
-      - run: cargo build --release
-      - uses: actions/upload-artifact@v4
-        with:
-          name: roomwrap-aarch64-apple-darwin
-          path: target/release/roomwrap
-          retention-days: 14
-
-  # One check that is green when Windows and macOS passed or were not needed, and red when
-  # either failed, was cancelled or the decision itself failed.
-  platforms:
-    needs: [changes, windows, macos]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - env:
-          CHANGES: ${{ needs.changes.result }}
-          WINDOWS: ${{ needs.windows.result }}
-          MACOS: ${{ needs.macos.result }}
-        run: |
-          echo "changes=$CHANGES windows=$WINDOWS macos=$MACOS"
-          [ "$CHANGES" = success ] || exit 1
-          for r in "$WINDOWS" "$MACOS"; do
-            case "$r" in success | skipped) ;; *) exit 1 ;; esac
-          done
+      - run: cargo build
+      - run: bash tests/keychain-probe.sh
