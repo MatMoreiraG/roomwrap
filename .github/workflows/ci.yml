@@ -9,8 +9,8 @@ permissions:
 jobs:
   keychain:
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - run: cargo build
-      - run: bash tests/keychain-probe.sh
+      - run: bash tests/claude-file-probe.sh
