@@ -21,9 +21,9 @@ $c1 = @('-NoProfile', '-Command', 'Get-Content $env:SystemRoot\win.ini | Select-
 $cmd = 'Get-Content $env:SystemRoot\win.ini -TotalCount 1; Write-Output reached-the-end'
 icacls 'C:\Program Files\WindowsPowerShell\Modules\ImageHelpers'
 icacls 'C:\Program Files\WindowsPowerShell\Modules\PowerShellGet'
-icacls 'C:\Program Files\WindowsPowerShell\Modules\ImageHelpers' /grant '*S-1-15-2-1:(OI)(CI)RX' | Out-Null
-Set-Content (Join-Path $work 't.ps1') @'
-Import-Module Microsoft.PowerShell.Utility
-Trace-Command -Name CommandDiscovery,Modules -PSHost -Expression { Get-ChildItem C:\ | Out-Null } 2>&1 | Out-Null
-'@
-& $rw --ro-bind $work $work -- $ps -NoProfile -ExecutionPolicy Bypass -File "$work\t.ps1" 2>&1 | ForEach-Object { "$_" } | Where-Object { $_ -match 'Started analysis|Files\\|Modules\\|ERROR|xception|denied|non module|Cmdlet found' -and $_ -notmatch 'Caching command' } | Select-Object -Last 40 | ForEach-Object { Write-Host $_ }
+foreach ($d in 'ImageHelpers', 'TestsHelpers') { icacls "C:\Program Files\WindowsPowerShell\Modules\$d" /grant '*S-1-15-2-1:(OI)(CI)RX' | Out-Null }
+Write-Host '===== after-granting-both'
+& $rw -- $ps -NoProfile -Command 'Get-Content $env:SystemRoot\win.ini -TotalCount 1; Write-Output reached-the-end; Get-ChildItem C:\Windows\System32\drivers\etc | Select-Object -First 1 -ExpandProperty Name' 2>&1 | ForEach-Object { Write-Host $_ }
+Write-Host "exit=$LASTEXITCODE"
+Write-Host '===== still-blocked: write into the Windows folder'
+& $rw -- $ps -NoProfile -Command 'try { Set-Content $env:SystemRoot\rw-probe.txt x -ErrorAction Stop; "wrote" } catch { "blocked" }' 2>&1 | ForEach-Object { Write-Host $_ }
