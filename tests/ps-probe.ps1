@@ -18,13 +18,18 @@ $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 $cache = Join-Path $env:RUNNER_TEMP 'cache'
 New-Item -ItemType Directory -Force $cache | Out-Null
 $c1 = @('-NoProfile', '-Command', 'Get-Content $env:SystemRoot\win.ini | Select-Object -First 1; Write-Output done; "cache=" + $env:PSModuleAnalysisCachePath; "temp=" + $env:TEMP')
-$cases = @(
-  @{ n = 'control'; a = @($ps, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$work\probe.ps1") },
-  @{ n = 'trace'; a = @($rw, '--ro-bind', $work, $work, '--', $ps, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$work\probe.ps1") }
-)
-foreach ($c in $cases) {
-  Write-Host "===== $($c.n)"
-  $exe = $c.a[0]; $rest = $c.a[1..($c.a.Count - 1)]
-  & $exe @rest 2>&1 | ForEach-Object { Write-Host $_ }
-  Write-Host "exit=$LASTEXITCODE"
-}
+$cmd = 'Get-Content $env:SystemRoot\win.ini -TotalCount 1; Write-Output reached-the-end'
+icacls 'C:\Program Files\WindowsPowerShell\Modules\ImageHelpers'
+icacls 'C:\Program Files\WindowsPowerShell\Modules\PowerShellGet'
+Write-Host '===== before'
+& $rw -- $ps -NoProfile -Command $cmd 2>&1 | ForEach-Object { Write-Host $_ }
+Write-Host '===== psmodulepath-without-programfiles'
+& $rw --setenv PSModulePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules" -- $ps -NoProfile -Command '$env:PSModulePath; Get-Content $env:SystemRoot\win.ini -TotalCount 1' 2>&1 | ForEach-Object { Write-Host $_ }
+# Give the one module folder the runner image locked the read access every other system folder has.
+icacls 'C:\Program Files\WindowsPowerShell\Modules\ImageHelpers' /grant '*S-1-15-2-1:(OI)(CI)RX' | Out-Null
+Write-Host '===== after-granting-ImageHelpers'
+& $rw -- $ps -NoProfile -Command $cmd 2>&1 | ForEach-Object { Write-Host $_ }
+Write-Host '===== after-with-user-modules-folder'
+New-Item -ItemType Directory -Force "$env:USERPROFILE\Documents\WindowsPowerShell\Modules\Mine" | Out-Null
+Set-Content "$env:USERPROFILE\Documents\WindowsPowerShell\Modules\Mine\Mine.psm1" 'function Get-Mine { 1 }'
+& $rw -- $ps -NoProfile -Command $cmd 2>&1 | ForEach-Object { Write-Host $_ }
