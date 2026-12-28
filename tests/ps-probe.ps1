@@ -15,12 +15,16 @@ try { "psd1=" + ([IO.File]::ReadAllText("$PSHOME\Modules\Microsoft.PowerShell.Ma
 try { [void][Reflection.Assembly]::Load('Microsoft.PowerShell.Commands.Management, Version=3.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35'); "asm=ok" } catch { "asm-err=" + $_.Exception.Message }
 '@
 $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+$cache = Join-Path $env:RUNNER_TEMP 'cache'
+New-Item -ItemType Directory -Force $cache | Out-Null
+$c1 = @('-NoProfile', '-Command', 'Get-Content $env:SystemRoot\win.ini | Select-Object -First 1; Write-Output done; "cache=" + $env:PSModuleAnalysisCachePath; "temp=" + $env:TEMP')
 $cases = @(
-  @{ n = 'control'; a = @($ps, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$work\probe.ps1") },
-  @{ n = 'sandbox'; a = @($rw, '--ro-bind', $work, $work, '--', $ps, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$work\probe.ps1") },
-  @{ n = 'sandbox-share-desktop'; a = @($rw, '--share-desktop', '--ro-bind', $work, $work, '--', $ps, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$work\probe.ps1") },
-  @{ n = 'sandbox-command'; a = @($rw, '--', $ps, '-NoProfile', '-Command', 'Get-Content $env:SystemRoot\win.ini | Select-Object -First 1; Write-Output done') },
-  @{ n = 'sandbox-pwsh'; a = @($rw, '--ro-bind', $work, $work, '--', 'C:\Program Files\PowerShell\7\pwsh.exe', '-NoProfile', '-File', "$work\probe.ps1") }
+  @{ n = 'plain'; a = @($rw, '--', $ps) + $c1 },
+  @{ n = 'only-pshome'; a = @($rw, '--setenv', 'PSModulePath', "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules", '--', $ps) + $c1 },
+  @{ n = 'cache-writable'; a = @($rw, '--bind', $cache, $cache, '--setenv', 'PSModuleAnalysisCachePath', "$cache\c.dat", '--', $ps) + $c1 },
+  @{ n = 'cache-nul'; a = @($rw, '--setenv', 'PSModuleAnalysisCachePath', 'NUL', '--', $ps) + $c1 },
+  @{ n = 'cache-in-temp'; a = @($rw, '--', 'cmd', '/c', "set PSModuleAnalysisCachePath=%TEMP%\c.dat&& $ps -NoProfile -Command Get-Content `$env:SystemRoot\win.ini; Write-Output done") },
+  @{ n = 'both'; a = @($rw, '--bind', $cache, $cache, '--setenv', 'PSModuleAnalysisCachePath', "$cache\d.dat", '--setenv', 'PSModulePath', "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules", '--', $ps) + $c1 }
 )
 foreach ($c in $cases) {
   Write-Host "===== $($c.n)"
