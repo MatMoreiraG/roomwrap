@@ -21,15 +21,9 @@ $c1 = @('-NoProfile', '-Command', 'Get-Content $env:SystemRoot\win.ini | Select-
 $cmd = 'Get-Content $env:SystemRoot\win.ini -TotalCount 1; Write-Output reached-the-end'
 icacls 'C:\Program Files\WindowsPowerShell\Modules\ImageHelpers'
 icacls 'C:\Program Files\WindowsPowerShell\Modules\PowerShellGet'
-Write-Host '===== before'
-& $rw -- $ps -NoProfile -Command $cmd 2>&1 | ForEach-Object { Write-Host $_ }
-Write-Host '===== psmodulepath-without-programfiles'
-& $rw --setenv PSModulePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules" -- $ps -NoProfile -Command '$env:PSModulePath; Get-Content $env:SystemRoot\win.ini -TotalCount 1' 2>&1 | ForEach-Object { Write-Host $_ }
-# Give the one module folder the runner image locked the read access every other system folder has.
 icacls 'C:\Program Files\WindowsPowerShell\Modules\ImageHelpers' /grant '*S-1-15-2-1:(OI)(CI)RX' | Out-Null
-Write-Host '===== after-granting-ImageHelpers'
-& $rw -- $ps -NoProfile -Command $cmd 2>&1 | ForEach-Object { Write-Host $_ }
-Write-Host '===== after-with-user-modules-folder'
-New-Item -ItemType Directory -Force "$env:USERPROFILE\Documents\WindowsPowerShell\Modules\Mine" | Out-Null
-Set-Content "$env:USERPROFILE\Documents\WindowsPowerShell\Modules\Mine\Mine.psm1" 'function Get-Mine { 1 }'
-& $rw -- $ps -NoProfile -Command $cmd 2>&1 | ForEach-Object { Write-Host $_ }
+Set-Content (Join-Path $work 't.ps1') @'
+Import-Module Microsoft.PowerShell.Utility
+Trace-Command -Name CommandDiscovery,Modules -PSHost -Expression { Get-ChildItem C:\ | Out-Null } 2>&1 | Out-Null
+'@
+& $rw --ro-bind $work $work -- $ps -NoProfile -ExecutionPolicy Bypass -File "$work\t.ps1" 2>&1 | ForEach-Object { "$_" } | Where-Object { $_ -match 'Started analysis|Files\\|Modules\\|ERROR|xception|denied|non module|Cmdlet found' -and $_ -notmatch 'Caching command' } | Select-Object -Last 40 | ForEach-Object { Write-Host $_ }
