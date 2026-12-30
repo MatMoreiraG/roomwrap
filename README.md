@@ -178,7 +178,7 @@ Each run gets a new app container, the same kind of sandbox Store apps run in. W
 
 For each path you bind, roomwrap creates a capability, adds an entry for it to the path's permissions and gives that capability to the container. The entries stay on disk so the next run starts faster. They have no effect on a run without the matching rule, and `--revoke` removes them.
 
-Windows ignores deny entries in the container check, so hiding a path inside a bind takes more work. roomwrap cuts the path off from the permissions it inherits while the run lasts, then puts them back. Runs that need the same cut share it, and the last one to finish restores it. The saved permissions live in `AppData\Local\roomwrap`, which sandboxed commands can't reach.
+Windows ignores deny entries in the container check, so hiding a path inside a bind takes more work. roomwrap cuts the path off from the permissions it inherits while the run lasts, then puts them back. Runs that need the same cut share it, and the last one to finish restores it. A permission you change on the path meanwhile stays as you left it; if you remove one it inherited, the path stops inheriting. The saved permissions live in `AppData\Local\roomwrap`, which sandboxed commands can't reach.
 
 The command starts on a window station and desktop made for the run, inside a job object that kills the whole process tree at the end.
 
@@ -216,7 +216,7 @@ There are no limits on CPU, memory or disk. The sandbox also shares the kernel w
 
 Binding changes permissions on your real files. The first bind of a large folder can take a while, and you can't bind a path whose permissions you can't change. Network paths are refused.
 
-If roomwrap is killed during a run, a hidden or read-only path inside a bind can stay cut off from its inherited permissions. The next run that cuts the same path repairs it, or you can run `icacls PATH /inheritance:e`.
+If roomwrap is killed during a run, a hidden or read-only path inside a bind can stay cut off from its inherited permissions. The next run that cuts the same path repairs it, or you can run `icacls PATH /inheritance:e`. If the saved permissions can't be read, the path stays cut off and roomwrap tells you where the file is.
 
 While one run hides a path or makes it read-only inside a bind, other runs can lose the access they inherited there.
 

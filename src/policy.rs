@@ -405,13 +405,12 @@ pub(crate) fn drop_covered<P: AsRef<Path>>(
         .collect()
 }
 
-/// Apply the `--remount-ro` paths to resolved rules, and drop the rules a
-/// later one covers. Each remount at `path`, given after the first `at`
-/// rules, looks at what the rules before it leave in effect: when the one
-/// covering `path` is writable, a read-only rule for `path` goes in there,
-/// followed by a copy of each deeper rule, so those keep what they give, as
-/// bubblewrap's remount, which leaves the mounts below alone. A hidden or
-/// read-only path is left as it is.
+/// Apply the `--remount-ro` paths to resolved rules. Each one at `path`,
+/// given after the first `at` rules, looks at what the rules before it leave
+/// in effect: when the one covering `path` is writable, a read-only rule for
+/// `path` goes in there, followed by a copy of each deeper rule, so those
+/// keep what they give, as bubblewrap's remount, which leaves the mounts
+/// below alone. A hidden or read-only path is left as it is.
 pub(crate) fn apply_remounts(
     rules: Vec<(PathBuf, Access)>,
     remounts: Vec<(usize, PathBuf)>,
@@ -449,7 +448,7 @@ pub(crate) fn apply_remounts(
             out.push(rule);
         }
     }
-    Ok(drop_covered(out, covers))
+    Ok(out)
 }
 
 /// Capability name for one grant, derived from the profile, the kind of

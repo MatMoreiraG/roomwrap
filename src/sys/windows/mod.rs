@@ -482,6 +482,8 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
 }
 
 pub(crate) fn revoke(policy: &Policy) -> Result<(), Error> {
+    // Under the lock cuts are taken with, as in `prepare`.
+    let _lock = carve::Lock::take().map_err(|e| Error::Setup(format!("lock: {e:#}")))?;
     let mut failures = Vec::new();
     // A remount leaves a read-only grant, as a read-only rule does.
     let rules = policy
