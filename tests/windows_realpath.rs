@@ -25,10 +25,13 @@ use std::time::Instant;
 const ROOMWRAP: &str = env!("CARGO_BIN_EXE_roomwrap");
 const TASK: &str = "roomwrap realpath";
 /// Held by whoever changes the permission or the task.
-const LOCK: &str = r"C:\Windows\System32\roomwrap-realpath.lock";
+const LOCK: &str = r"C:\Windows\System32\roomwrap\realpath.lock";
+const LOCK_DIR: &str = r"C:\Windows\System32\roomwrap";
+const TASK_FILE: &str = r"C:\Windows\System32\Tasks\roomwrap realpath";
 /// The device's entry for the capability: read its attributes, and wait on it.
 const ENTRY: &str = "(A;;0x100080;;;S-1-15-3-1024-3926530552-1805857057-4201131974-2352482112-2310903605-3400573967-3534289078-572543436)";
 const FILE_SHARE_READ: u32 = 1;
+const FILE_SHARE_WRITE: u32 = 2;
 /// The device's permission list as Windows makes it.
 const NEW_DEVICE: &str = "D:(A;;FX;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FX;;;RC)";
 /// A permission list .NET won't edit: it has a denial after what it denies.
@@ -76,7 +79,7 @@ fn scheduler(script: &str) -> String {
 fn wait(what: &str, done: impl Fn() -> bool) {
     let start = Instant::now();
     while !done() {
-        assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+        assert!(start.elapsed() < Duration::from_secs(90), "{what}");
         sleep(Duration::from_millis(500));
     }
 }
@@ -128,7 +131,17 @@ fn resolve_helper() {
             .open(r"\\.\MountPointManager");
         assert!(opened.is_err(), "opened with access {access:#x}");
     }
+    assert!(open_for_attributes(LOCK).is_err(), "opened the lock");
+    // Which it could, if only the file were closed to it.
+    open_for_attributes(r"C:\Windows\System32\kernel32.dll").unwrap();
     fs::canonicalize(".").unwrap();
+}
+
+fn open_for_attributes(path: &str) -> std::io::Result<fs::File> {
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .open(path)
 }
 
 /// Whether a run with `options` resolves a path. It never gets more of the
@@ -146,7 +159,7 @@ fn resolves(work: &Work, options: &[&str]) -> bool {
             .args(["resolve_helper", "--exact", "--ignored", "--nocapture"]),
     );
     let stderr = stderr(&out);
-    assert!(!stderr.contains("opened with access"));
+    assert!(!stderr.contains("opened"), "{stderr}");
     assert!(out.status.success() || stderr.contains("PermissionDenied"));
     out.status.success()
 }
@@ -186,7 +199,8 @@ fn disallow() -> Output {
     output(Command::new(ROOMWRAP).arg("--disallow-realpath"))
 }
 
-/// Takes the lock as another change under way would.
+/// Takes the lock as another change under way would. The setup must have run
+/// before, since it makes the folder.
 fn hold_lock() -> fs::File {
     let start = Instant::now();
     loop {
@@ -219,6 +233,8 @@ impl Machine {
             return None;
         }
         let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        // Written once, because Windows spells a list that was written differently.
+        set_device_acl(&device_acl());
         let acl = device_acl();
         assert!(
             !task_exists() && !acl.contains("S-1-15-3-1024-"),
@@ -238,7 +254,7 @@ impl Drop for Machine {
     fn drop(&mut self) {
         let _ = Command::new(ROOMWRAP).arg("--disallow-realpath").output();
         set_device_acl(&self.acl);
-        let _ = fs::remove_file(LOCK);
+        let _ = fs::remove_dir_all(LOCK_DIR);
     }
 }
 
@@ -298,6 +314,14 @@ fn the_startup_task_gives_the_permission_again() {
     wait("it did not try again", || device_acl().contains(ENTRY));
     wait("the task did not end", || !task_is_running());
     assert_eq!(result(), "0");
+
+    // After a while it gives up, and says so.
+    set_device_acl(NOT_EDITABLE);
+    start_task();
+    wait("the task did not start", task_is_running);
+    wait("the task did not give up", || !task_is_running());
+    assert_ne!(result(), "0");
+    assert!(!device_acl().contains(ENTRY));
 }
 
 /// The startup task adds nothing once its task is gone, or is someone else's.
@@ -312,8 +336,17 @@ fn the_startup_task_gives_no_permission_without_its_own_task() {
         let lock = hold_lock();
         start_task();
         wait("the task did not start", task_is_running);
-        // Deleted while it waits, without the lock.
+        // Deleted while it waits, without the lock. Its program goes on.
+        let program = scheduler(&format!(
+            "$tasks.GetTask('{TASK}').GetInstances(0).Item(1).EnginePID"
+        ));
+        let alive = || {
+            powershell(&format!(
+                "@(Get-Process -Id {program} -ErrorAction Ignore).Count"
+            )) == "1"
+        };
         scheduler(&format!("$tasks.DeleteTask('{TASK}', 0)"));
+        assert!(alive());
         if other {
             let out = output(Command::new("schtasks.exe").args([
                 "/create", "/tn", TASK, "/sc", "once", "/st", "00:00", "/tr", "cmd.exe",
@@ -321,40 +354,30 @@ fn the_startup_task_gives_no_permission_without_its_own_task() {
             assert!(out.status.success());
         }
         drop(lock);
-        sleep(Duration::from_secs(8));
+        wait("the task's program did not end", || !alive());
         assert_eq!(device_acl(), machine.acl, "another's task: {other}");
         assert!(disallow().status.success());
         machine.assert_untouched();
     }
 }
 
-/// A handle that anyone can have on the lock doesn't stop a change.
+/// A program that could open the lock could hold up every change. That a
+/// sandbox can't, not even for its attributes, is in `resolve_helper`.
 #[test]
-fn a_program_that_watches_the_lock_holds_nobody_up() {
-    let Some(machine) = Machine::take() else {
+fn only_administrators_can_open_the_lock() {
+    let Some(_machine) = Machine::take() else {
         return;
     };
-    const FILE_READ_ATTRIBUTES: u32 = 0x80;
-    let watch = || {
-        fs::OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .open(LOCK)
-            .unwrap()
-    };
     assert!(allow().status.success());
-    let first = watch();
-    let lock = hold_lock();
-    let second = watch();
-    drop(lock);
-    assert!(disallow().status.success());
-    machine.assert_untouched();
-    assert!(allow().status.success());
-    drop((first, second));
-
-    // What would hold it, only administrators can open.
-    let acl = powershell(&format!("(Get-Acl '{LOCK}').Sddl"));
-    assert!(acl.starts_with("O:BA"), "{acl}");
-    assert!(acl.ends_with("D:P(A;;FA;;;SY)(A;;FA;;;BA)"), "{acl}");
+    for (path, acl) in [
+        (LOCK_DIR, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+        (LOCK, "D:(A;ID;FA;;;SY)(A;ID;FA;;;BA)"),
+    ] {
+        let sddl = powershell(&format!("(Get-Acl '{path}').Sddl")).replace("AI", "");
+        assert!(sddl.starts_with("O:BA") && sddl.ends_with(acl), "{sddl}");
+    }
+    let work = Work::new("lock");
+    assert!(resolves(&work, &["--realpath"]));
 }
 
 /// Its maker could change what SYSTEM runs, if the task stayed theirs.
@@ -367,10 +390,10 @@ fn a_task_someone_made_under_its_name_is_replaced() {
         "/create", "/tn", TASK, "/sc", "once", "/st", "00:00", "/tr", "cmd.exe",
     ]));
     assert!(out.status.success());
-    let file = format!(r"C:\Windows\System32\Tasks\{TASK}");
-    let grant = output(Command::new("icacls.exe").args([&file, "/grant", "*S-1-1-0:F"]));
+    let file = TASK_FILE;
+    let grant = output(Command::new("icacls.exe").args([file, "/grant", "*S-1-1-0:F"]));
     assert!(grant.status.success());
-    let owned = output(Command::new("icacls.exe").args([&file, "/setowner", "*S-1-5-19"]));
+    let owned = output(Command::new("icacls.exe").args([file, "/setowner", "*S-1-5-19"]));
     assert!(owned.status.success());
 
     assert!(allow().status.success());
@@ -389,7 +412,7 @@ fn a_task_someone_made_under_its_name_is_replaced() {
 
 /// The task runs as SYSTEM, so only SYSTEM and administrators may change it.
 fn assert_task_is_only_administrators() {
-    let acl = output(Command::new("icacls.exe").arg(format!(r"C:\Windows\System32\Tasks\{TASK}")));
+    let acl = output(Command::new("icacls.exe").arg(TASK_FILE));
     let acl = String::from_utf8_lossy(&acl.stdout).into_owned();
     let others = acl.matches(":(").count() - acl.matches(":(R)").count();
     assert_eq!((others, acl.matches(":(F)").count()), (2, 2), "{acl}");
@@ -447,11 +470,12 @@ fn a_change_that_never_ends_stops_the_next_one_before_it_starts() {
     let Some(machine) = Machine::take() else {
         return;
     };
+    assert!(disallow().status.success());
     let lock = hold_lock();
     let out = allow();
     assert_eq!(out.status.code(), Some(125));
-    assert!(!task_exists());
-    assert_eq!(device_acl(), machine.acl);
+    assert!(stderr(&out).contains("realpath.lock"));
+    machine.assert_untouched();
     drop(lock);
     // And it works again once that one is gone.
     assert!(allow().status.success());
@@ -468,7 +492,7 @@ fn a_task_that_cannot_be_registered_leaves_no_permission() {
     let acl = device_acl();
     scheduler(&format!("$tasks.DeleteFolder('{TASK}', 0)"));
     assert_eq!(out.status.code(), Some(125));
-    assert!(!stderr(&out).contains("Undoing it failed"));
+    assert!(!stderr(&out).contains("may still"));
     assert_eq!(acl, machine.acl);
     machine.assert_untouched();
 }
@@ -482,7 +506,7 @@ fn a_permission_that_cannot_be_given_leaves_no_task() {
     let out = allow();
     assert_eq!(out.status.code(), Some(125));
     assert!(stderr(&out).contains("canonical"));
-    assert!(!stderr(&out).contains("Undoing it failed"));
+    assert!(!stderr(&out).contains("may still"));
     assert!(!task_exists());
     assert!(!device_acl().contains(ENTRY));
 }
@@ -529,7 +553,9 @@ fn a_task_closed_to_administrators_can_be_undone_and_replaced() {
             "$tasks.GetTask('{TASK}').SetSecurityDescriptor('O:SYG:SYD:P(A;;FA;;;SY)(A;;FR;;;BA)', 0)"
         ));
         assert!(change().status.success());
-        if task_exists() {
+        let replaced = task_exists();
+        assert_eq!(replaced, device_acl().contains(ENTRY));
+        if replaced {
             assert_task_is_only_administrators();
         }
         assert!(disallow().status.success());
@@ -550,52 +576,121 @@ fn a_task_that_cannot_be_removed_still_loses_the_permission() {
         let file = fs::OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ)
-            .open(format!(r"C:\Windows\System32\Tasks\{TASK}"))
+            .open(TASK_FILE)
             .unwrap();
         let out = change();
         let acl = device_acl();
         drop(file);
         assert_eq!(out.status.code(), Some(125));
+        assert!(stderr(&out).contains("The task 'roomwrap realpath' may still be there"));
         assert_eq!(acl, machine.acl);
         assert!(disallow().status.success());
         machine.assert_untouched();
     }
 }
 
-/// Killed at any point, it holds nobody up, and undoing it leaves nothing.
+/// And the other way around.
 #[test]
-fn a_setup_killed_halfway_can_be_undone() {
+fn a_permission_that_cannot_be_removed_still_loses_the_task() {
+    let Some(_machine) = Machine::take() else {
+        return;
+    };
+    assert!(allow().status.success());
+    set_device_acl(&format!("{NOT_EDITABLE}{ENTRY}"));
+    let out = disallow();
+    assert_eq!(out.status.code(), Some(125));
+    assert!(stderr(&out).contains("Runs may still resolve paths"));
+    assert!(!task_exists());
+    assert!(device_acl().contains(ENTRY));
+}
+
+/// When the setup fails and undoing it does too, both failures are told.
+#[test]
+fn a_setup_that_cannot_be_undone_says_what_may_be_left() {
     let Some(machine) = Machine::take() else {
         return;
     };
-    let mut cut = 0;
-    for delay in [200, 400, 600, 800, 1000, 1300, 1600] {
+    let mut seen = false;
+    // The task's file has to be in use from when it is made until it is
+    // deleted, which is soon after.
+    for _ in 0..10 {
+        set_device_acl(NOT_EDITABLE);
         let mut setup = Command::new(ROOMWRAP)
             .arg("--allow-realpath")
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        sleep(Duration::from_millis(delay));
-        cut += u32::from(setup.try_wait().unwrap().is_none());
-        output(Command::new("taskkill.exe").args(["/t", "/f", "/pid", &setup.id().to_string()]));
-        setup.wait().unwrap();
-        eprintln!("after {delay} ms: task {}", task_exists());
+        let mut file = None;
+        while file.is_none() && setup.try_wait().unwrap().is_none() {
+            file = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(TASK_FILE)
+                .ok();
+        }
+        let out = setup.wait_with_output().unwrap();
+        show("--allow-realpath", &out);
+        drop(file);
+        assert_eq!(out.status.code(), Some(125));
+        let error = stderr(&out);
+        assert!(error.contains("canonical"));
+        seen = error.contains("The task 'roomwrap realpath' may still be there");
+        set_device_acl(&machine.acl);
         assert!(disallow().status.success());
         machine.assert_untouched();
+        if seen {
+            break;
+        }
     }
-    assert!(cut > 0, "every setup was over before it was killed");
+    assert!(seen, "undoing the setup never failed");
+}
 
-    // Between the task and the permission, or as near as it gets.
-    let file = PathBuf::from(format!(r"C:\Windows\System32\Tasks\{TASK}"));
+/// What a setup or an undoing that is killed can leave: only the task, or
+/// only the permission. Both changes work from there.
+#[test]
+fn a_change_killed_halfway_can_be_done_again() {
+    let Some(machine) = Machine::take() else {
+        return;
+    };
+    for permission in [false, true] {
+        for change in [allow, disallow] {
+            assert!(allow().status.success());
+            if permission {
+                scheduler(&format!("$tasks.DeleteTask('{TASK}', 0)"));
+            } else {
+                set_device_acl(&machine.acl);
+            }
+            assert!(change().status.success());
+            assert_eq!(task_exists(), device_acl().contains(ENTRY));
+            assert!(disallow().status.success());
+            machine.assert_untouched();
+        }
+    }
+}
+
+/// Killed while it holds the lock, it holds nobody up.
+#[test]
+fn a_killed_change_lets_go_of_the_lock() {
+    let Some(machine) = Machine::take() else {
+        return;
+    };
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    assert!(disallow().status.success());
     let mut setup = Command::new(ROOMWRAP)
         .arg("--allow-realpath")
         .spawn()
         .unwrap();
-    while !file.exists() && setup.try_wait().unwrap().is_none() {
-        std::hint::spin_loop();
+    while fs::File::open(LOCK).err().and_then(|e| e.raw_os_error()) != Some(ERROR_SHARING_VIOLATION)
+    {
+        assert!(setup.try_wait().unwrap().is_none(), "it ended first");
     }
-    output(Command::new("taskkill.exe").args(["/t", "/f", "/pid", &setup.id().to_string()]));
+    let killed =
+        output(Command::new("taskkill.exe").args(["/t", "/f", "/pid", &setup.id().to_string()]));
+    assert!(killed.status.success());
     setup.wait().unwrap();
+    let start = Instant::now();
     assert!(disallow().status.success());
+    assert!(start.elapsed() < Duration::from_secs(30));
     machine.assert_untouched();
 }
 
@@ -621,64 +716,130 @@ fn it_takes_an_administrator() {
     }
 }
 
-/// .NET loads the library COR_PROFILER_PATH names into every program, and
-/// tells the event log when it can't. So could a user's, elevated.
+/// Nor is an administrator's program that wasn't started as one.
 #[test]
-fn the_callers_variables_do_not_reach_the_elevated_step() {
+fn it_takes_an_elevated_administrator() {
+    let Some(machine) = Machine::take() else {
+        return;
+    };
+    let work = Work::new("elevated");
+    let (script, log) = (work.0.join("run.cmd"), work.0.join("log"));
+    let lines = format!(
+        "@\"{ROOMWRAP}\" --allow-realpath > \"{0}.new\" 2>&1\r\n@echo exit %errorlevel% >> \"{0}.new\"\r\n@move \"{0}.new\" \"{0}\"\r\n",
+        log.display()
+    );
+    fs::write(&script, lines).unwrap();
+    let out = output(
+        Command::new("runas.exe")
+            .arg("/trustlevel:0x20000")
+            .arg(format!("cmd.exe /d /c {}", script.display())),
+    );
+    assert!(out.status.success());
+    wait("it did not end", || log.exists());
+    let log = fs::read_to_string(&log).unwrap();
+    assert!(log.contains("needs an administrator"), "{log}");
+    assert!(log.contains("exit 125"), "{log}");
+    machine.assert_untouched();
+}
+
+/// .NET loads into every program the profiler that variables, or the user's
+/// part of the registry, name, and tells the event log when it can't.
+#[test]
+fn the_callers_profiler_does_not_reach_the_elevated_step() {
+    const PROFILER: &str = "{9D1B5B1C-6A8F-4F0E-9F1C-3A1D7A1F0B11}";
+    const KEY: &str = r"HKCU\Software\Microsoft\.NETFramework";
     let Some(_machine) = Machine::take() else {
         return;
     };
-    let work = Work::new("variables");
-    const PROFILER: &str = "{9D1B5B1C-6A8F-4F0E-9F1C-3A1D7A1F0B11}";
+    let work = Work::new("profiler");
+    let library = work.0.join("profiler.dll");
+    fs::write(&library, "not a library").unwrap();
+    let library = library.display().to_string();
+    let values = [
+        ("COR_ENABLE_PROFILING", "REG_DWORD", "1"),
+        ("COR_PROFILER", "REG_SZ", PROFILER),
+        ("COR_PROFILER_PATH", "REG_SZ", &library),
+    ];
+    let with_variables = |cmd: &mut Command| {
+        cmd.envs(values.iter().map(|(name, _, data)| (name, data)));
+        assert!(output(cmd).status.success());
+    };
+    let reg = |args: &[&str]| assert!(output(Command::new("reg.exe").args(args)).status.success());
+    let with_registry = |cmd: &mut Command| {
+        for (name, kind, data) in values {
+            reg(&["add", KEY, "/v", name, "/t", kind, "/d", data, "/f"]);
+        }
+        let out = output(cmd);
+        for (name, _, _) in values {
+            reg(&["delete", KEY, "/v", name, "/f"]);
+        }
+        assert!(out.status.success());
+    };
     let told = || {
         sleep(Duration::from_secs(2));
         let events = powershell(
             "Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='.NET Runtime'} \
              -MaxEvents 20 -ErrorAction SilentlyContinue | ForEach-Object Message; exit 0",
         );
-        events
-            .to_uppercase()
-            .contains(&PROFILER[1..PROFILER.len() - 1])
+        let name = &PROFILER[1..PROFILER.len() - 1];
+        events.to_uppercase().matches(name).count()
     };
-    let loaded = |cmd: &mut Command, name: &str| {
-        let library = work.0.join(name);
-        fs::write(&library, "not a library").unwrap();
-        let out = output(
-            cmd.env("COR_ENABLE_PROFILING", "1")
-                .env("COR_PROFILER", PROFILER)
-                .env("COR_PROFILER_PATH", &library),
-        );
-        assert!(out.status.success());
-        told()
+    with_variables(Command::new(ROOMWRAP).arg("--allow-realpath"));
+    with_registry(Command::new(ROOMWRAP).arg("--allow-realpath"));
+    assert_eq!(told(), 0);
+    // Where they do reach it, or the line above says nothing.
+    let mut other = Command::new("powershell.exe");
+    other.args(["-NoProfile", "-Command", "exit 0"]);
+    with_registry(&mut other);
+    assert_eq!(told(), 1);
+    with_variables(&mut other);
+    assert_eq!(told(), 2);
+}
+
+/// Nor from the class a user can register in place of Task Scheduler.
+#[test]
+fn the_callers_classes_do_not_reach_the_elevated_step() {
+    let Some(_machine) = Machine::take() else {
+        return;
     };
-    assert!(!loaded(
-        Command::new(ROOMWRAP).arg("--allow-realpath"),
-        "setup.dll"
+    const CLASS: &str = "{0f87369f-a4e5-4cfc-bd3e-73e6154572dd}";
+    let work = Work::new("classes");
+    let (library, ran) = (work.0.join("planted.dll"), work.0.join("ran"));
+    let key = format!(r"HKCU\Software\Classes\CLSID\{CLASS}");
+    let server = format!(r"{key}\InprocServer32");
+    let reg = |args: &[&str]| assert!(output(Command::new("reg.exe").args(args)).status.success());
+    powershell(&format!(
+        "Add-Type -OutputAssembly '{}' -TypeDefinition '[System.Runtime.InteropServices.ComVisible(true)] \
+         public class Planted {{ public Planted() {{ System.IO.File.WriteAllText(@\"{}\", \"\"); }} }}'",
+        library.display(),
+        ran.display()
     ));
-    // Nor from the user's part of the registry, where .NET has settings too.
-    let key = r"HKCU\Software\Microsoft\.NETFramework";
-    let library = work.0.join("registry.dll");
-    fs::write(&library, "not a library").unwrap();
-    let values = [
-        ("COR_ENABLE_PROFILING", "REG_DWORD", "1".into()),
-        ("COR_PROFILER", "REG_SZ", PROFILER.into()),
-        ("COR_PROFILER_PATH", "REG_SZ", library.display().to_string()),
-    ];
-    let reg = |args: &[&str]| output(Command::new("reg.exe").args(args)).status.success();
-    for (name, kind, data) in &values {
-        assert!(reg(&["add", key, "/v", name, "/t", kind, "/d", data, "/f"]));
+    let code_base = format!("file:///{}", library.display());
+    for (name, data) in [
+        (
+            "Assembly",
+            "planted, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null",
+        ),
+        ("Class", "Planted"),
+        ("CodeBase", &code_base),
+        ("RuntimeVersion", "v4.0.30319"),
+        ("ThreadingModel", "Both"),
+    ] {
+        reg(&["add", &server, "/v", name, "/d", data, "/f"]);
     }
+    reg(&["add", &server, "/ve", "/d", "mscoree.dll", "/f"]);
     let out = allow();
-    for (name, _, _) in &values {
-        assert!(reg(&["delete", key, "/v", name, "/f"]));
-    }
+    let reached = ran.exists();
+    // .NET's own way to make the class, or the line above says nothing.
+    let control = output(Command::new("powershell.exe").args([
+        "-NoProfile",
+        "-Command",
+        &format!("[void][Activator]::CreateInstance([Type]::GetTypeFromCLSID('{CLASS}'))"),
+    ]));
+    reg(&["delete", &key, "/f"]);
     assert!(out.status.success());
-    assert!(!told());
-    // Seen where they do reach it, or the checks above say nothing.
-    assert!(loaded(
-        Command::new("powershell.exe").args(["-NoProfile", "-Command", "exit 0"]),
-        "control.dll"
-    ));
+    assert!(!reached);
+    assert!(ran.exists(), "{control:?}");
 }
 
 /// The capability is a public name, so someone can have given it a file: a

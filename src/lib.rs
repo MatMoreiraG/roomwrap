@@ -97,9 +97,8 @@ pub fn disallow_loopback() -> Result<(), Error> {
 /// Let [`run_with_realpath`] do what it says, which Windows refuses app
 /// containers. This needs an elevated process; do it once, at install
 /// time. It adds a scheduled task that does it again each time Windows
-/// starts, and lasts until [`disallow_realpath`]. When a step fails, neither
-/// the permission nor the task stays. The error says so if undoing them
-/// failed too.
+/// starts, and lasts until [`disallow_realpath`]. When a step fails, the
+/// others are undone, and the error says if something may be left.
 pub fn allow_realpath() -> Result<(), Error> {
     sys::set_realpath(true)
 }

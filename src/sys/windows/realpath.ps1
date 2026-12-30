@@ -10,16 +10,16 @@ $ErrorActionPreference = 'Stop'
 $env:PSModulePath = "$PSHOME\Modules"
 $name = 'roomwrap realpath'
 
-# One change at a time, until this process ends. The file is where only administrators can make
-# it, and no one else may open it for more than its attributes, which keeps nobody out. It stays:
-# deleting it would let such a handle keep its name taken.
-$only = [Security.AccessControl.FileSecurity]::new()
-$only.SetSecurityDescriptorSddlForm('O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
-$file = [Environment]::SystemDirectory + '\roomwrap-realpath.lock'
+# One change at a time, until this process ends. Only administrators may open the lock, even to
+# look at it, because the folder it is in is closed to everyone else.
+$folder = [Environment]::SystemDirectory + '\roomwrap'
+$only = [Security.AccessControl.DirectorySecurity]::new()
+$only.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+[void][IO.Directory]::CreateDirectory($folder, $only)
 $until = [DateTime]::UtcNow.AddSeconds(60)
 while (-not $lock) {
     try {
-        $lock = [IO.FileStream]::new($file, 'OpenOrCreate', 'ReadData, WriteData', 'None', 1, 'None', $only)
+        $lock = [IO.File]::Open("$folder\realpath.lock", 'OpenOrCreate', 'ReadWrite', 'None')
     } catch {
         if ([DateTime]::UtcNow -gt $until) { throw }
         [Threading.Thread]::Sleep(200)
@@ -27,12 +27,13 @@ while (-not $lock) {
 }
 
 function Connect-Tasks {
-    # By its class ID, because a user can point its name at something else.
-    $script:tasks = [Activator]::CreateInstance([Type]::GetTypeFromCLSID('0f87369f-a4e5-4cfc-bd3e-73e6154572dd'))
+    # Task Scheduler, by its class ID and through COM: a user can point its name, and .NET's own
+    # way to make it, at something else.
+    $script:tasks = [Runtime.InteropServices.Marshal]::BindToMoniker('new:{0f87369f-a4e5-4cfc-bd3e-73e6154572dd}')
     $tasks.Connect()
-    $script:folder = $tasks.GetFolder('\')
+    $script:root = $tasks.GetFolder('\')
 }
-function Get-Task { $folder.GetTasks(1) | Where-Object Name -eq $name }
+function Get-Task { $root.GetTasks(1) | Where-Object Name -eq $name }
 
 function Set-Access($change) {
     $device = '\\.\MountPointManager'
@@ -47,10 +48,10 @@ function Set-Access($change) {
 }
 '@
 
-# Windows makes the device anew when it starts, without the entry, so a task adds it each time. It
-# looks for itself first: once --disallow-realpath has removed it, it adds nothing. Nor does it for
-# a task that someone else made under its name since, which can't be one that SYSTEM runs. Task
-# Scheduler doesn't try again when a program fails, so the task does.
+# Windows is expected to make the device anew when it starts, without the entry, so a task adds it
+# each time. It looks for itself first: once --disallow-realpath has removed it, it adds nothing.
+# Nor does it for a task that someone else made under its name since, which can't be one that
+# SYSTEM runs. Task Scheduler doesn't try again when a program fails, so the task does.
 $startup = @"
 foreach (`$pause in 5, 10, 20, 0) {
     try {
@@ -66,22 +67,19 @@ $shared
 }
 "@
 
-. ([scriptblock]::Create($shared))
-
 function Undo {
+    $left = @()
     try {
         Connect-Tasks
-        if (Get-Task) { $folder.DeleteTask($name, 0) }
-    } finally {
-        Set-Access RemoveAccessRuleAll
+        if (Get-Task) { $root.DeleteTask($name, 0) }
+    } catch {
+        $left += "The task '$name' may still be there, and let runs resolve paths once Windows starts again: $_"
     }
+    try { Set-Access RemoveAccessRuleAll } catch { $left += "Runs may still resolve paths: $_" }
+    if ($left) { throw ($left -join ' ') }
 }
 
-# First, also to set it up: a task someone else made under this name would stay theirs to change.
-Undo
-if (-not $allow) { exit 0 }
-
-try {
+function Add-Both {
     $task = $tasks.NewTask(0)
     $task.RegistrationInfo.Description = 'Lets programs in roomwrap sandboxes resolve paths. To remove: roomwrap --disallow-realpath'
     $task.Settings.DisallowStartIfOnBatteries = $false
@@ -94,12 +92,23 @@ try {
     $code = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($startup))
     $run.Arguments = "-NoProfile -NonInteractive -EncodedCommand $code"
     # A new one (2), as SYSTEM (S-1-5-18), and only administrators can change it.
-    [void]$folder.RegisterTaskDefinition($name, $task, 2, 'S-1-5-18', $null, 5, 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)')
+    [void]$root.RegisterTaskDefinition($name, $task, 2, 'S-1-5-18', $null, 5, 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)')
     Set-Access SetAccessRule
+}
+
+try {
+    . ([scriptblock]::Create($shared))
+    # First, also to set it up: a task someone else made under this name would stay theirs to change.
+    Undo
+    if ($allow) {
+        try { Add-Both } catch {
+            $failed = "$_"
+            try { Undo } catch { throw "$failed $_" }
+            throw $failed
+        }
+    }
 } catch {
-    # Both or neither.
-    $failed = $_
-    try { Undo } catch { throw "$failed Undoing it failed too: $_" }
-    throw $failed
+    [Console]::Error.WriteLine("$_")
+    exit 1
 }
 exit 0
