@@ -77,6 +77,7 @@ pub struct Policy {
     pub(crate) network: Network,
     pub(crate) desktop: Desktop,
     pub(crate) new_session: bool,
+    pub(crate) realpath: bool,
 }
 
 impl Default for Policy {
@@ -99,6 +100,7 @@ impl Policy {
             network: Network::Allow,
             desktop: Desktop::Private,
             new_session: false,
+            realpath: false,
         }
     }
 
@@ -156,6 +158,16 @@ impl Policy {
     /// terminal.
     pub fn new_session(mut self, new_session: bool) -> Self {
         self.new_session = new_session;
+        self
+    }
+
+    /// Let the command resolve paths on Windows (`realpath`, Rust's
+    /// `canonicalize`), once an administrator has run
+    /// [`allow_realpath`](crate::allow_realpath). It can then also list the
+    /// disks with their letters, mounted folders and unique IDs. macOS always
+    /// lets a command resolve paths.
+    pub fn realpath(mut self, realpath: bool) -> Self {
+        self.realpath = realpath;
         self
     }
 

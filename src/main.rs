@@ -77,9 +77,11 @@ roomwrap options:
                            localhost. Nothing to do on macOS
   --disallow-loopback      Windows: alone, as an administrator: undo
                            --allow-loopback
+  --realpath               Windows: let COMMAND resolve paths, which some
+                           programs need to start. Needs --allow-realpath once
   --allow-realpath         Windows: alone, as an administrator, once (an
-                           installer does it): let programs resolve paths,
-                           which some need to start. Nothing to do on macOS
+                           installer does it): let runs with --realpath
+                           resolve paths. Nothing to do on macOS
   --disallow-realpath      Windows: alone, as an administrator: undo
                            --allow-realpath
   -h, --help               show this help
@@ -269,6 +271,7 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
             "--unshare-net" | "--unshare-all" => policy = policy.network(Network::Deny),
             "--share-net" => policy = policy.network(Network::Allow),
             "--share-desktop" => policy = policy.desktop(Desktop::Shared),
+            "--realpath" => policy = policy.realpath(true),
             "--new-session" => policy = policy.new_session(true),
             "--chdir" => chdir = Some(PathBuf::from(value(&mut iter, flag)?)),
             "--setenv" => {
@@ -483,6 +486,14 @@ mod tests {
                 Policy::new(),
                 Command::new("c").env("A", "1").env_clear().env("B", "2")
             )
+        );
+    }
+
+    #[test]
+    fn realpath_is_asked_for() {
+        assert_eq!(
+            action(&["--realpath", "c"]),
+            Action::Run(Policy::new().realpath(true), Command::new("c"))
         );
     }
 

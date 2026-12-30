@@ -84,11 +84,11 @@ pub fn disallow_loopback() -> Result<(), Error> {
     sys::disallow_loopback()
 }
 
-/// Let the programs in every run resolve paths (`realpath`, Rust's
-/// `canonicalize`), which Windows refuses app containers. This needs an
-/// elevated process; do it once, at install time. It adds a scheduled task
-/// that does it again each time Windows starts, and lasts until
-/// [`disallow_realpath`].
+/// Let runs with [`Policy::realpath`] resolve paths, which Windows refuses
+/// app containers. This needs an elevated process; do it once, at install
+/// time. It adds a scheduled task that does it again each time Windows
+/// starts, and lasts until [`disallow_realpath`]. When it fails, neither the
+/// permission nor the task stays.
 pub fn allow_realpath() -> Result<(), Error> {
     sys::set_realpath(true)
 }

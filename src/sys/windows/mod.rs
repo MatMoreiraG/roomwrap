@@ -439,7 +439,10 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
     let container = Container::create(policy)?;
     let rule_caps = prepare(&policy.profile, &rules, &pins)?;
     let nul = Sid::capability(NUL_CAPABILITY)?;
-    let mount_manager = Sid::capability(realpath::CAPABILITY)?;
+    let mount_manager = match policy.realpath {
+        true => Some(Sid::capability(realpath::CAPABILITY)?),
+        false => None,
+    };
     let network: Vec<Sid> = match policy.network {
         Network::Allow => appcontainer::NETWORK_CAPABILITIES
             .iter()
@@ -447,8 +450,8 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
             .collect::<Result<_, _>>()?,
         Network::Deny => Vec::new(),
     };
-    let held: Vec<*mut c_void> = [nul.as_ptr(), mount_manager.as_ptr()]
-        .into_iter()
+    let held: Vec<*mut c_void> = std::iter::once(nul.as_ptr())
+        .chain(mount_manager.iter().map(Sid::as_ptr))
         .chain(network.iter().map(Sid::as_ptr))
         .chain(std::iter::once(container.sid.as_ptr()))
         .collect();
@@ -456,7 +459,8 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
 
     unsafe { acl::allow_null_device(nul.as_ptr()) }.map_err(|e| Error::Setup(format!("{e:#}")))?;
     let mut caps: Vec<*mut c_void> = rule_caps.iter().map(|(_, sid)| sid.as_ptr()).collect();
-    caps.extend([nul.as_ptr(), mount_manager.as_ptr()]);
+    caps.push(nul.as_ptr());
+    caps.extend(mount_manager.iter().map(Sid::as_ptr));
     caps.extend(network.iter().map(Sid::as_ptr));
 
     let mut desktop = match policy.desktop {

@@ -6,11 +6,21 @@
 //!
 //! To name a file by its drive letter, `GetFinalPathNameByHandle` asks the
 //! mount manager, a device that Windows opens to every program except app
-//! containers. Every container holds a capability of its own for it (named
-//! `roomwrap.device.mountmgr`, so its SID is public), and `realpath.ps1` lets that capability read
-//! the device's attributes, which is all the question takes, and no more than every ordinary
-//! process already has. It needs an administrator once.
+//! containers. `realpath.ps1`, run once by an administrator, lets one
+//! capability read the device's attributes, which is all the question takes,
+//! and only the containers of runs that ask for it (`Policy::realpath`) hold
+//! that capability.
+//!
+//! The capability is not a secret: Windows derives its SID from the name, and
+//! any program outside a sandbox can start an app container of its own with
+//! it. That program can already ask the device itself, so it gains nothing,
+//! but the entry is not roomwrap's alone. What it opens is every query the
+//! device answers without read or write access: the letters and mounted
+//! folders of the disks, and their unique IDs.
 
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
 
@@ -26,16 +36,33 @@ const SCRIPT: &str = include_str!("realpath.ps1");
 /// What the script exits with when it is not run as an administrator.
 const NOT_ADMINISTRATOR: i32 = 5;
 
+/// The folder `GetSystemDirectoryW` wrote to `buffer`, given what it returned:
+/// 0 when it failed, and the size it needs when the buffer is too small.
+fn system_dir(buffer: &[u16], returned: usize) -> Option<PathBuf> {
+    if returned == 0 || returned >= buffer.len() {
+        return None;
+    }
+    let dir = PathBuf::from(OsString::from_wide(&buffer[..returned]));
+    dir.is_absolute().then_some(dir)
+}
+
 /// Open the device (or, with `allow` false, close it again), now and at
-/// every start of Windows. Needs an administrator.
+/// every start of Windows. When opening it fails, it is left closed. Needs an
+/// administrator.
 pub(crate) fn set(allow: bool) -> Result<(), Error> {
-    let mut dir = [0u16; 260];
-    // From Windows, not the environment, since this runs elevated.
-    let len = unsafe { GetSystemDirectoryW(dir.as_mut_ptr(), dir.len() as u32) } as usize;
-    let dir = String::from_utf16_lossy(dir.get(..len).unwrap_or_default());
-    let out = Command::new(format!(r"{dir}\WindowsPowerShell\v1.0\powershell.exe"))
+    // This runs elevated, so nothing in it may come from the environment or
+    // the current folder, which are the user's: PowerShell loads code that
+    // variables such as COR_PROFILER name.
+    let mut buffer = [0u16; 260];
+    let returned = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    let system = system_dir(&buffer, returned as usize)
+        .ok_or_else(|| Error::Setup("Windows did not give its system folder".to_string()))?;
+    let out = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
         .args(["-NoProfile", "-NonInteractive", "-Command"])
         .arg(format!("$allow = ${allow}\n{SCRIPT}"))
+        .env_clear()
+        .envs(system.parent().map(|root| ("SystemRoot", root)))
+        .current_dir(&system)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| Error::Setup(format!("start Windows PowerShell: {e}")))?;
@@ -49,5 +76,27 @@ pub(crate) fn set(allow: bool) -> Result<(), Error> {
             "change who can resolve paths: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_system_folder_windows_did_not_give_is_refused() {
+        let mut buffer = [0u16; 260];
+        let text: Vec<u16> = r"C:\Windows\system32".encode_utf16().collect();
+        buffer[..text.len()].copy_from_slice(&text);
+        assert_eq!(
+            system_dir(&buffer, text.len()),
+            Some(PathBuf::from(r"C:\Windows\system32"))
+        );
+        // Failed, too small (the size it needs), and too small by the final zero.
+        for returned in [0, 300, 260] {
+            assert_eq!(system_dir(&buffer, returned), None);
+        }
+        // Without its drive it would mean the current one.
+        assert_eq!(system_dir(&buffer[2..], text.len() - 2), None);
     }
 }
