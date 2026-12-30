@@ -611,30 +611,26 @@ fn a_setup_that_cannot_be_undone_says_what_may_be_left() {
         return;
     };
     let mut seen = false;
-    // The task's file has to be in use from when it is written until it is
-    // deleted, which is soon after.
-    let end: Vec<u8> = "</Task>"
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .collect();
-    for _ in 0..10 {
+    // The task's file has to be in use from when Windows is done making it
+    // until it is deleted, soon after. In use any earlier, the task can't be
+    // made. Only looking at its size, as here, is no use of it.
+    for delay in (0..100).step_by(5) {
         set_device_acl(NOT_EDITABLE);
         let mut setup = Command::new(ROOMWRAP)
             .arg("--allow-realpath")
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let mut file = None;
-        while file.is_none() && setup.try_wait().unwrap().is_none() {
-            if fs::read(TASK_FILE).is_ok_and(|text| text.windows(end.len()).any(|part| part == end))
-            {
-                file = fs::OpenOptions::new()
-                    .read(true)
-                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                    .open(TASK_FILE)
-                    .ok();
-            }
+        while fs::metadata(TASK_FILE).map_or(0, |file| file.len()) == 0
+            && setup.try_wait().unwrap().is_none()
+        {
+            std::hint::spin_loop();
         }
+        sleep(Duration::from_millis(delay));
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(TASK_FILE);
         let out = setup.wait_with_output().unwrap();
         show("--allow-realpath", &out);
         drop(file);
