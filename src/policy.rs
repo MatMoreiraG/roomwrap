@@ -405,12 +405,13 @@ pub(crate) fn drop_covered<P: AsRef<Path>>(
         .collect()
 }
 
-/// Apply the `--remount-ro` paths to resolved rules. Each one at `path`,
-/// given after the first `at` rules, looks at the rules before it: when the
-/// last one covering `path` is writable, a read-only rule for `path` goes in
-/// there, followed by a copy of each earlier rule deeper than `path`, so
-/// those keep what they give, as bubblewrap's remount, which leaves the
-/// mounts below alone. A hidden or read-only path is left as it is.
+/// Apply the `--remount-ro` paths to resolved rules, and drop the rules a
+/// later one covers. Each remount at `path`, given after the first `at`
+/// rules, looks at what the rules before it leave in effect: when the one
+/// covering `path` is writable, a read-only rule for `path` goes in there,
+/// followed by a copy of each deeper rule, so those keep what they give, as
+/// bubblewrap's remount, which leaves the mounts below alone. A hidden or
+/// read-only path is left as it is.
 pub(crate) fn apply_remounts(
     rules: Vec<(PathBuf, Access)>,
     remounts: Vec<(usize, PathBuf)>,
@@ -422,6 +423,8 @@ pub(crate) fn apply_remounts(
     let mut rules = rules.into_iter();
     for index in 0..=count {
         while let Some((_, path)) = remounts.next_if(|(at, _)| *at <= index) {
+            // A rule covered by now is gone: copied, it would come back.
+            out = drop_covered(out, &covers);
             let covering = out.iter().rev().find(|(root, _)| covers(root, &path));
             match covering.map(|(_, access)| *access) {
                 None => {
@@ -446,7 +449,7 @@ pub(crate) fn apply_remounts(
             out.push(rule);
         }
     }
-    Ok(out)
+    Ok(drop_covered(out, covers))
 }
 
 /// Capability name for one grant, derived from the profile, the kind of
