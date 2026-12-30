@@ -539,6 +539,89 @@ mod tests {
     }
 
     #[test]
+    fn a_remount_does_not_bring_back_a_covered_rule() {
+        let covers = |root: &Path, path: &Path| path.starts_with(root);
+        let p = PathBuf::from;
+        let rules = vec![
+            (p("/work/out"), Access::ReadWrite),
+            (p("/work"), Access::ReadWrite),
+        ];
+        let out = apply_remounts(rules, vec![(2, p("/work"))], covers).unwrap();
+        assert_eq!(
+            drop_covered(out, covers),
+            vec![(p("/work"), Access::ReadOnly)]
+        );
+    }
+
+    /// What bubblewrap does, step by step: every folder shows the mount put
+    /// over it last, and a remount changes only the folders that still show
+    /// the mount at its path. Every sequence of up to four options over
+    /// three nested folders and one beside them must give the same access.
+    #[test]
+    fn every_order_of_rules_gives_what_the_mounts_would() {
+        const PATHS: [&str; 4] = ["/w", "/w/a", "/w/a/b", "/w/c"];
+        const STEPS: [Option<Access>; 4] = [
+            Some(Access::ReadWrite),
+            Some(Access::ReadOnly),
+            Some(Access::Hidden),
+            None, // --remount-ro
+        ];
+        let covers = |root: &Path, path: &Path| path.starts_with(root);
+        let choices = PATHS.len() * STEPS.len();
+        for len in 1..=4u32 {
+            for code in 0..choices.pow(len) {
+                let steps: Vec<(&str, Option<Access>)> = (0..len)
+                    .map(|i| code / choices.pow(i) % choices)
+                    .map(|c| (PATHS[c / STEPS.len()], STEPS[c % STEPS.len()]))
+                    .collect();
+                // Each folder's mount (the step that made it) and access.
+                let mut mounts: [Option<(usize, Access)>; 4] = [None; 4];
+                let mut refused = false;
+                let mut rules = Vec::new();
+                let mut remounts = Vec::new();
+                for (step, (path, access)) in steps.iter().enumerate() {
+                    let top = mounts[PATHS.iter().position(|p| p == path).unwrap()];
+                    refused |= access.is_none() && top.is_none();
+                    for (mount, at) in mounts.iter_mut().zip(PATHS) {
+                        if !Path::new(at).starts_with(path) {
+                            continue;
+                        }
+                        match (access, &mut *mount) {
+                            (Some(access), _) => *mount = Some((step, *access)),
+                            (None, Some((id, access)))
+                                if Some(*id) == top.map(|t| t.0)
+                                    && *access == Access::ReadWrite =>
+                            {
+                                *access = Access::ReadOnly;
+                            }
+                            _ => {}
+                        }
+                    }
+                    match access {
+                        Some(access) => rules.push((PathBuf::from(path), *access)),
+                        None => remounts.push((rules.len(), PathBuf::from(path))),
+                    }
+                }
+                let out = apply_remounts(rules, remounts, covers);
+                assert_eq!(out.is_err(), refused, "{steps:?}");
+                let Ok(out) = out else { continue };
+                let out = drop_covered(out, covers);
+                for (mount, at) in mounts.iter().zip(PATHS) {
+                    let deepest = out
+                        .iter()
+                        .filter(|(root, _)| covers(root, Path::new(at)))
+                        .max_by_key(|(root, _)| root.components().count());
+                    assert_eq!(
+                        deepest.map(|(_, access)| *access),
+                        mount.map(|(_, access)| access),
+                        "{at} after {steps:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn path_key_normalizes_windows_spellings() {
         assert_eq!(path_key(Path::new(r"C:\Repo\Src\")), "c:/repo/src");
         assert_eq!(path_key(Path::new(r"\\?\C:\Repo")), "c:/repo");

@@ -842,6 +842,354 @@ mod tests {
         assert_eq!(added_since(&now, &written), vec![ace(9), ace(2)]);
     }
 
+    /// An allow or deny ACE for `sid`.
+    fn entry(kind: u8, sid: &[u8], mask: u32, flags: u8) -> Vec<u8> {
+        let mut ace = vec![kind, flags, (8 + sid.len()) as u8, 0];
+        ace.extend_from_slice(&mask.to_le_bytes());
+        ace.extend_from_slice(sid);
+        ace
+    }
+
+    const FULL: u32 = 0x001F_01FF;
+    const MODIFY: u32 = 0x0013_01BF;
+    const READ: u32 = 0x0012_00A9;
+    /// Inherited by files and folders below.
+    const BELOW: u8 = 0x3;
+    const EVERYONE: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    const GUESTS: &[u8] = &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x22, 2, 0, 0];
+    const USERS: &[u8] = &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 2, 0, 0];
+    const EVERY_APP: &[u8] = &[1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 1, 0, 0, 0];
+
+    /// A real folder to cut, inside one that lets Everyone and Users in and
+    /// passes that on.
+    struct Folder {
+        parent: PathBuf,
+        path: PathBuf,
+        id: Id,
+    }
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let parent =
+                std::env::temp_dir().join(format!("roomwrap-carve-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&parent);
+            std::fs::create_dir_all(parent.join("cut")).unwrap();
+            let parent = dunce::canonicalize(parent).unwrap();
+            let path = parent.join("cut");
+            let id = object::id(&object::open(&path, READ_CONTROL, true).unwrap()).unwrap();
+            let folder = Self { parent, path, id };
+            set(
+                &folder.parent,
+                &[
+                    entry(0, EVERYONE, FULL, BELOW),
+                    entry(0, USERS, READ, BELOW),
+                ],
+                true,
+            );
+            folder
+        }
+
+        fn state(&self) -> PathBuf {
+            state_dir(&self.path, &self.id).join("state")
+        }
+
+        fn cut(&self) -> Carve {
+            unsafe { carve(&self.path, &self.id, &[], false) }
+                .unwrap()
+                .expect("a cut")
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(state_dir(&self.path, &self.id));
+            let _ = std::fs::remove_dir_all(&self.parent);
+        }
+    }
+
+    /// Give `path` these explicit ACEs, as an administrator would.
+    fn set(path: &Path, aces: &[Vec<u8>], protected: bool) {
+        let info = if protected {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+        let file = object::open(path, READ_CONTROL | WRITE_DAC, true).unwrap();
+        unsafe { write_dacl(&file, aces, info) }.unwrap();
+    }
+
+    /// Every ACE on `path`, inherited ones too, and whether it is protected.
+    fn get(path: &Path) -> (Vec<Vec<u8>>, bool) {
+        let file = object::open(path, READ_CONTROL, true).unwrap();
+        let (dacl, protected) = unsafe { read_dacl(&file) }.unwrap();
+        (unsafe { aces(dacl.acl) }.unwrap(), protected)
+    }
+
+    /// Change the ACEs on `path` the way an administrator would meanwhile.
+    fn edit(path: &Path, change: impl FnOnce(&mut Vec<Vec<u8>>)) {
+        let (mut aces, protected) = get(path);
+        aces.retain(|ace| flags(ace) & INHERITED_ACE == 0);
+        change(&mut aces);
+        set(path, &aces, protected);
+    }
+
+    /// What `path` had, inherited ones included, is what it has.
+    #[test]
+    fn a_cut_put_back_leaves_the_folder_as_it_was() {
+        let folder = Folder::new("round-trip");
+        // One the cut takes out, between two it keeps, one of them the same
+        // as an inherited one, and one with generic rights for what is below.
+        let own = [
+            entry(1, GUESTS, READ, 0),
+            entry(0, EVERY_APP, READ, BELOW),
+            entry(0, USERS, READ, BELOW),
+            entry(0, GUESTS, 0x1000_0000, BELOW | 0x8),
+        ];
+        for protected in [false, true] {
+            set(&folder.path, &own, protected);
+            let before = get(&folder.path);
+            let first = folder.cut();
+            let (cut, is_protected) = get(&folder.path);
+            assert!(is_protected && !cut.iter().any(|ace| allows_app_package(ace, &[2])));
+            let second = folder.cut();
+            first.restore().unwrap();
+            assert!(get(&folder.path).1, "still held");
+            second.restore().unwrap();
+            assert_eq!(get(&folder.path), before);
+            assert!(!folder.state().exists());
+        }
+    }
+
+    #[test]
+    fn a_cut_whose_saved_state_is_damaged_stays_closed() {
+        for protected in [true, false] {
+            let folder = Folder::new(&format!("damaged-{protected}"));
+            set(
+                &folder.path,
+                &[
+                    entry(0, EVERYONE, FULL, BELOW),
+                    entry(0, EVERY_APP, READ, 0),
+                ],
+                protected,
+            );
+            let held = folder.cut();
+            let cut = get(&folder.path);
+            std::fs::write(folder.state(), b"damaged").unwrap();
+            let _ = held.restore();
+            assert_eq!(get(&folder.path), cut, "protected before: {protected}");
+            assert_eq!(std::fs::read(folder.state()).unwrap(), b"damaged");
+            // A later run is not stuck on it, and changes nothing either.
+            let later = folder.cut();
+            assert_eq!(get(&folder.path), cut);
+            let _ = later.restore();
+            assert_eq!(get(&folder.path), cut);
+            assert_eq!(std::fs::read(folder.state()).unwrap(), b"damaged");
+        }
+    }
+
+    #[test]
+    fn a_state_that_can_be_read_again_is_put_back() {
+        let folder = Folder::new("unreadable");
+        set(
+            &folder.path,
+            &[
+                entry(0, EVERYONE, FULL, BELOW),
+                entry(0, EVERY_APP, READ, 0),
+            ],
+            true,
+        );
+        let before = get(&folder.path);
+        let held = folder.cut();
+        let cut = get(&folder.path);
+        // A folder in its place can't be read as a file.
+        let aside = folder.state().with_extension("aside");
+        std::fs::rename(folder.state(), &aside).unwrap();
+        std::fs::create_dir(folder.state()).unwrap();
+        let _ = held.restore();
+        assert_eq!(get(&folder.path), cut);
+        let later = folder.cut();
+        assert_eq!(get(&folder.path), cut);
+        std::fs::remove_dir(folder.state()).unwrap();
+        std::fs::rename(&aside, folder.state()).unwrap();
+        later.restore().unwrap();
+        assert_eq!(get(&folder.path), before);
+    }
+
+    #[test]
+    fn a_damaged_state_does_not_stop_a_later_cut() {
+        let folder = Folder::new("damaged-reopened");
+        let held = folder.cut();
+        std::fs::write(folder.state(), b"damaged").unwrap();
+        let _ = held.restore();
+        // Someone put the folder right by hand, and let every app in.
+        let own = [
+            entry(0, EVERYONE, FULL, BELOW),
+            entry(0, EVERY_APP, READ, 0),
+        ];
+        set(&folder.path, &own, false);
+        let before = get(&folder.path);
+        let later = folder.cut();
+        let (cut, protected) = get(&folder.path);
+        assert!(protected && !cut.iter().any(|ace| allows_app_package(ace, &[2])));
+        later.restore().unwrap();
+        assert_eq!(get(&folder.path), before);
+        // The damaged file is still there for whoever wants to look.
+        let kept = std::fs::read_dir(folder.state().parent().unwrap())
+            .unwrap()
+            .any(|entry| std::fs::read(entry.unwrap().path()).unwrap() == b"damaged");
+        assert!(kept);
+    }
+
+    #[test]
+    fn an_ace_taken_off_during_the_run_stays_off() {
+        let folder = Folder::new("taken-off");
+        let own = [
+            entry(0, EVERYONE, FULL, BELOW),
+            entry(0, GUESTS, READ, BELOW),
+            entry(0, EVERY_APP, READ, 0),
+        ];
+        for between_holds in [false, true] {
+            set(&folder.path, &own, false);
+            let first = folder.cut();
+            edit(&folder.path, |aces| aces.retain(|ace| *ace != own[1]));
+            // A second run cutting it again must not lose track of that.
+            let second = between_holds.then(|| {
+                edit(&folder.path, |aces| aces.push(own[2].clone()));
+                folder.cut()
+            });
+            first.restore().unwrap();
+            if let Some(second) = second {
+                second.restore().unwrap();
+            }
+            let (now, protected) = get(&folder.path);
+            assert!(!protected);
+            assert!(!now.contains(&own[1]), "it came back");
+            // What the cut itself took out does come back, once.
+            assert_eq!(now.iter().filter(|ace| **ace == own[2]).count(), 1);
+            assert!(now.contains(&own[0]));
+        }
+    }
+
+    #[test]
+    fn an_ace_changed_during_the_run_stays_changed() {
+        let folder = Folder::new("changed");
+        let wide = entry(0, GUESTS, MODIFY, BELOW);
+        let narrow = entry(0, GUESTS, READ, BELOW);
+        set(
+            &folder.path,
+            &[entry(0, EVERYONE, FULL, BELOW), wide.clone()],
+            false,
+        );
+        let held = folder.cut();
+        edit(&folder.path, |aces| {
+            for ace in aces.iter_mut().filter(|ace| **ace == wide) {
+                *ace = narrow.clone();
+            }
+        });
+        held.restore().unwrap();
+        let (now, _) = get(&folder.path);
+        assert!(now.contains(&narrow) && !now.contains(&wide));
+    }
+
+    /// While a folder is cut, what it inherited is on it as its own. Taking
+    /// one of those off must not be undone by inheriting it again.
+    #[test]
+    fn an_inherited_ace_taken_off_during_the_run_stays_off() {
+        let folder = Folder::new("inherited-off");
+        let users = entry(0, USERS, READ, BELOW);
+        let held = folder.cut();
+        edit(&folder.path, |aces| {
+            assert!(aces.contains(&users));
+            aces.retain(|ace| *ace != users);
+        });
+        held.restore().unwrap();
+        let (now, protected) = get(&folder.path);
+        assert!(protected);
+        assert_eq!(now, [entry(0, EVERYONE, FULL, BELOW)]);
+    }
+
+    /// Giving more to someone the folder already let in is no reason to stop
+    /// inheriting.
+    #[test]
+    fn an_ace_widened_during_the_run_keeps_the_folder_inheriting() {
+        let folder = Folder::new("widened");
+        let users = entry(0, USERS, READ, BELOW);
+        let more = entry(0, USERS, MODIFY, BELOW);
+        let held = folder.cut();
+        edit(&folder.path, |aces| {
+            for ace in aces.iter_mut().filter(|ace| **ace == users) {
+                *ace = more.clone();
+            }
+        });
+        held.restore().unwrap();
+        let (now, protected) = get(&folder.path);
+        assert!(!protected);
+        assert_eq!(
+            now.iter()
+                .filter(|ace| flags(ace) & INHERITED_ACE == 0)
+                .count(),
+            1
+        );
+        assert_eq!(now[0], more);
+    }
+
+    /// Windows reads ACEs in order, so a deny only holds ahead of the allows.
+    #[test]
+    fn a_deny_added_during_the_run_stays_ahead_of_the_allows() {
+        let folder = Folder::new("deny-first");
+        let deny = entry(1, GUESTS, READ, BELOW);
+        set(&folder.path, &[entry(0, EVERYONE, FULL, BELOW)], false);
+        let held = folder.cut();
+        edit(&folder.path, |aces| aces.insert(0, deny.clone()));
+        held.restore().unwrap();
+        assert_eq!(get(&folder.path).0[0], deny);
+    }
+
+    /// A run killed at any point leaves what the next one needs to put the
+    /// folder back exactly.
+    #[test]
+    fn the_next_run_recovers_from_a_run_killed_at_any_point() {
+        let folder = Folder::new("killed");
+        let own = [
+            entry(0, EVERY_APP, READ, 0),
+            entry(0, USERS, READ, BELOW),
+            entry(0, EVERYONE, FULL, BELOW),
+        ];
+        for protected in [false, true] {
+            set(&folder.path, &own, protected);
+            let before = get(&folder.path);
+            let held = folder.cut();
+            let cut = get(&folder.path);
+            let state = std::fs::read(folder.state()).unwrap();
+            held.restore().unwrap();
+            let dir = folder.state().parent().unwrap().to_path_buf();
+            let after_a_kill = |what: &str| {
+                folder.cut().restore().unwrap();
+                assert_eq!(get(&folder.path), before, "killed {what}, {protected}");
+                assert!(!folder.state().exists());
+            };
+            // Half way through saving the state.
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("state.new"), &state[..state.len() / 2]).unwrap();
+            after_a_kill("while saving");
+            // With the state saved and nothing cut yet; the same as killed
+            // with the folder put back and the state not yet removed.
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(folder.state(), &state).unwrap();
+            after_a_kill("before the cut");
+            // With the folder cut, before and after its hold was written.
+            for holder in [None, Some("holder-4294963185-1-0")] {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(folder.state(), &state).unwrap();
+                set(&folder.path, &cut.0, true);
+                if let Some(holder) = holder {
+                    std::fs::write(dir.join(holder), b"").unwrap();
+                }
+                after_a_kill("during the run");
+            }
+        }
+    }
+
     #[test]
     fn this_process_is_a_live_holder() {
         assert!(holder_alive(&holder_name()));
