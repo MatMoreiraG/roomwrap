@@ -31,7 +31,6 @@ const TASK_FILE: &str = r"C:\Windows\System32\Tasks\roomwrap realpath";
 /// The device's entry for the capability: read its attributes, and wait on it.
 const ENTRY: &str = "(A;;0x100080;;;S-1-15-3-1024-3926530552-1805857057-4201131974-2352482112-2310903605-3400573967-3534289078-572543436)";
 const FILE_SHARE_READ: u32 = 1;
-const FILE_SHARE_WRITE: u32 = 2;
 /// The device's permission list as Windows makes it.
 const NEW_DEVICE: &str = "D:(A;;FX;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FX;;;RC)";
 /// A permission list .NET won't edit: it has a denial after what it denies.
@@ -604,48 +603,36 @@ fn a_permission_that_cannot_be_removed_still_loses_the_task() {
     assert!(device_acl().contains(ENTRY));
 }
 
-/// When the setup fails and undoing it does too, both failures are told.
+/// When the setup fails and undoing it does too, both failures are told. No
+/// other program can be made to get in the way at the right moment every
+/// time, so this runs the script with the two steps failing by themselves.
 #[test]
 fn a_setup_that_cannot_be_undone_says_what_may_be_left() {
+    const SCRIPT: &str = include_str!("../src/sys/windows/realpath.ps1");
     let Some(machine) = Machine::take() else {
         return;
     };
-    let mut seen = false;
-    // The task's file has to be in use from when Windows is done making it
-    // until it is deleted, soon after. In use any earlier, the task can't be
-    // made. Only looking at its size, as here, is no use of it.
-    for delay in (0..100).step_by(5) {
-        set_device_acl(NOT_EDITABLE);
-        let mut setup = Command::new(ROOMWRAP)
-            .arg("--allow-realpath")
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        while fs::metadata(TASK_FILE).map_or(0, |file| file.len()) == 0
-            && setup.try_wait().unwrap().is_none()
-        {
-            std::hint::spin_loop();
-        }
-        sleep(Duration::from_millis(delay));
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .open(TASK_FILE);
-        let out = setup.wait_with_output().unwrap();
-        show("--allow-realpath", &out);
-        drop(file);
-        assert_eq!(out.status.code(), Some(125));
-        let error = stderr(&out);
-        seen = error.contains("canonical")
-            && error.contains("The task 'roomwrap realpath' may still be there");
-        set_device_acl(&machine.acl);
-        assert!(disallow().status.success());
-        machine.assert_untouched();
-        if seen {
-            break;
-        }
+    let mut script = format!("$allow = $true\n{SCRIPT}").replace("\r\n", "\n");
+    for (step, failure) in [
+        ("    Set-Access SetAccessRule\n", "    throw 'not given.'\n"),
+        ("$root.DeleteTask($name, 0)", "throw 'not deleted.'"),
+    ] {
+        assert_eq!(script.matches(step).count(), 1, "{step}");
+        script = script.replace(step, failure);
     }
-    assert!(seen, "undoing the setup never failed");
+    let out = output(
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .env_remove("PSModulePath"),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let told = "not given. The task 'roomwrap realpath' may still be there, and let runs resolve \
+                paths once Windows starts again: not deleted.";
+    assert_eq!(stderr(&out).trim(), told);
+    assert!(task_exists());
+    assert_eq!(device_acl(), machine.acl);
+    assert!(disallow().status.success());
+    machine.assert_untouched();
 }
 
 /// What a setup or an undoing that is killed can leave: only the task, or
