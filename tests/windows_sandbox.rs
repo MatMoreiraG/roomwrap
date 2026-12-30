@@ -578,6 +578,102 @@ fn reaches_localhost_once_an_administrator_allows_it() {
     assert!(!out.status.success(), "--unshare-net reached localhost");
 }
 
+/// Resolves the current folder, and tries to get more of the mount manager
+/// than its attributes: `\\.\MountPointManager` for reading, for writing (it
+/// takes both to change a drive letter) and to change its permissions.
+#[test]
+#[ignore = "helper for programs_resolve_paths_once_an_administrator_allows_it"]
+fn realpath_helper() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_READ_DATA: u32 = 1;
+    const FILE_WRITE_DATA: u32 = 2;
+    const WRITE_DAC: u32 = 0x4_0000;
+    for access in [FILE_READ_DATA, FILE_WRITE_DATA, WRITE_DAC] {
+        let opened = fs::OpenOptions::new()
+            .access_mode(access)
+            .open(r"\\.\MountPointManager");
+        assert!(opened.is_err(), "opened with access {access:#x}");
+    }
+    fs::canonicalize(".").unwrap();
+}
+
+/// Undoes `--allow-realpath`, even when the test fails halfway.
+struct RealpathOff;
+
+impl Drop for RealpathOff {
+    fn drop(&mut self) {
+        let _ = Command::new(ROOMWRAP).arg("--disallow-realpath").output();
+    }
+}
+
+/// One test for every step, because the permission is machine-wide.
+#[test]
+fn programs_resolve_paths_once_an_administrator_allows_it() {
+    const TASK: &str = "roomwrap realpath";
+    let run = |program: &str, args: &[&str]| {
+        let out = Command::new(program).args(args).output().unwrap();
+        show(&format!("{program} {args:?}"), &out);
+        out
+    };
+    let off = run(ROOMWRAP, &["--disallow-realpath"]);
+    if !off.status.success() {
+        // Not elevated: CI runs elevated, so only a local run gets here.
+        assert!(String::from_utf8_lossy(&off.stderr).contains("administrator"));
+        eprintln!("skipping: not running as an administrator");
+        return;
+    }
+    let _guard = RealpathOff;
+    let fx = Fixture::new("realpath");
+    let resolves = || {
+        let out = run_helper(fx.roomwrap(), "realpath_helper");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("opened with access"));
+        assert!(out.status.success() || stderr.contains("PermissionDenied"));
+        out.status.success()
+    };
+    assert!(!resolves(), "resolved a path before --allow-realpath");
+
+    // Twice, as an upgrade does.
+    assert!(run(ROOMWRAP, &["--allow-realpath"]).status.success());
+    assert!(run(ROOMWRAP, &["--allow-realpath"]).status.success());
+    assert!(resolves(), "could not resolve a path");
+
+    // What the task does at startup, on a device as Windows makes it.
+    let fresh = "$acl = [Security.AccessControl.FileSecurity]::new(); \
+        $acl.SetSecurityDescriptorSddlForm('D:(A;;FX;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FX;;;RC)'); \
+        [IO.File]::SetAccessControl('\\\\.\\MountPointManager', $acl)";
+    assert!(
+        run("powershell.exe", &["-NoProfile", "-Command", fresh])
+            .status
+            .success()
+    );
+    assert!(!resolves(), "the permission outlived a new device");
+    assert!(run("schtasks.exe", &["/run", "/tn", TASK]).status.success());
+    let mut again = false;
+    for _ in 0..30 {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        again = resolves();
+        if again {
+            break;
+        }
+    }
+    assert!(again, "the startup task did not give the permission back");
+
+    // It runs as SYSTEM, so only SYSTEM and administrators may change it.
+    let file = format!(r"C:\Windows\System32\Tasks\{TASK}");
+    let acl = stdout(&run("icacls.exe", &[&file]));
+    let others = acl.matches(":(").count() - acl.matches(":(R)").count();
+    assert_eq!((others, acl.matches(":(F)").count()), (2, 2), "{acl}");
+
+    assert!(run(ROOMWRAP, &["--disallow-realpath"]).status.success());
+    assert!(!resolves(), "resolved a path after --disallow-realpath");
+    assert!(
+        !run("schtasks.exe", &["/query", "/tn", TASK])
+            .status
+            .success()
+    );
+}
+
 #[test]
 fn can_write_to_nul() {
     let fx = Fixture::new("nul");

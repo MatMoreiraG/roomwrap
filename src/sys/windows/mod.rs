@@ -34,6 +34,7 @@ mod desktop;
 mod loopback;
 mod object;
 mod proc_thread_attr;
+mod realpath;
 mod spawn;
 mod winutil;
 
@@ -394,6 +395,8 @@ pub(crate) fn disallow_loopback() -> Result<(), Error> {
     loopback::set_exemption(false)
 }
 
+pub(crate) use realpath::set as set_realpath;
+
 pub(crate) fn system_root() -> PathBuf {
     std::env::var_os("SystemRoot")
         .map(PathBuf::from)
@@ -436,6 +439,7 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
     let container = Container::create(policy)?;
     let rule_caps = prepare(&policy.profile, &rules, &pins)?;
     let nul = Sid::capability(NUL_CAPABILITY)?;
+    let mount_manager = Sid::capability(realpath::CAPABILITY)?;
     let network: Vec<Sid> = match policy.network {
         Network::Allow => appcontainer::NETWORK_CAPABILITIES
             .iter()
@@ -443,7 +447,8 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
             .collect::<Result<_, _>>()?,
         Network::Deny => Vec::new(),
     };
-    let held: Vec<*mut c_void> = std::iter::once(nul.as_ptr())
+    let held: Vec<*mut c_void> = [nul.as_ptr(), mount_manager.as_ptr()]
+        .into_iter()
         .chain(network.iter().map(Sid::as_ptr))
         .chain(std::iter::once(container.sid.as_ptr()))
         .collect();
@@ -451,7 +456,7 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
 
     unsafe { acl::allow_null_device(nul.as_ptr()) }.map_err(|e| Error::Setup(format!("{e:#}")))?;
     let mut caps: Vec<*mut c_void> = rule_caps.iter().map(|(_, sid)| sid.as_ptr()).collect();
-    caps.push(nul.as_ptr());
+    caps.extend([nul.as_ptr(), mount_manager.as_ptr()]);
     caps.extend(network.iter().map(Sid::as_ptr));
 
     let mut desktop = match policy.desktop {

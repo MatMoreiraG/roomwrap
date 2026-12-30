@@ -1125,3 +1125,8 @@ pub(crate) fn allow_loopback() -> Result<(), Error> {
 pub(crate) fn disallow_loopback() -> Result<(), Error> {
     Ok(())
 }
+
+/// macOS lets a sandbox resolve paths, so there is nothing to change.
+pub(crate) fn set_realpath(_allow: bool) -> Result<(), Error> {
+    Ok(())
+}

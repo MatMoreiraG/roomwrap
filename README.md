@@ -137,6 +137,7 @@ And these are roomwrap's own:
 | `--profile NAME` | Windows: keep one app's permission entries apart from another's. The default is `default` |
 | `--revoke` | Windows: with the path options of earlier runs and no command, remove the permission entries those runs left |
 | `--allow-loopback`, `--disallow-loopback` | Windows: the `localhost` setup below |
+| `--allow-realpath`, `--disallow-realpath` | Windows: the setup for programs that resolve paths, below |
 
 ### localhost on Windows
 
@@ -147,6 +148,16 @@ roomwrap --allow-loopback
 ```
 
 Later runs with the network on can then reach `localhost` without administrator rights, up to 16 at a time for each user. Any more still start, without `localhost`. The exemption covers 16 fixed container names on the whole machine and lasts until `roomwrap --disallow-loopback`. If you ship roomwrap with an app, your installer is a good place for this step.
+
+### Programs that resolve paths on Windows
+
+`realpath` fails in an app container ("Access is denied"), even on files the command can read, because Windows keeps app containers from asking which drive letter a disk has. Some programs, like Codex with a `CODEX_HOME`, don't start without it. Run this once from an elevated prompt:
+
+```bat
+roomwrap --allow-realpath
+```
+
+It lets roomwrap's containers, and no other app, read the attributes of the device that knows (`\\.\MountPointManager`), so commands can see the names and letters of your disks, mounted folders included. It doesn't let them open or change anything on those disks. Windows is expected to forget this when it restarts, so it also adds a scheduled task, `roomwrap realpath`, that runs as SYSTEM each time Windows starts. `roomwrap --disallow-realpath` removes both.
 
 ### From Rust
 
