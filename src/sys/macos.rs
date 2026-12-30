@@ -916,7 +916,8 @@ fn find_program(program: &str, cwd: &Path, env: &[(OsString, OsString)]) -> Resu
         .ok_or_else(|| Error::Spawn(format!("{program}: not found")))
 }
 
-pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error> {
+/// Every run can resolve paths here, so there is nothing to do for `_realpath`.
+pub(crate) fn run(policy: &Policy, command: &Command, _realpath: bool) -> Result<ExitCode, Error> {
     // With SIGCHLD ignored the kernel reaps the command at once, and its
     // pid, group and session could go to a process outside the run while
     // roomwrap still signals them.

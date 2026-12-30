@@ -433,13 +433,13 @@ fn working_dir(command: &Command, rules: &[(PathBuf, Access)]) -> Result<PathBuf
 /// Capability that opens the null device to every roomwrap container.
 const NUL_CAPABILITY: &str = "roomwrap.device.nul";
 
-pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error> {
+pub(crate) fn run(policy: &Policy, command: &Command, realpath: bool) -> Result<ExitCode, Error> {
     let (rules, pins) = resolve_rules(policy)?;
     let cwd = working_dir(command, &rules)?;
     let container = Container::create(policy)?;
     let rule_caps = prepare(&policy.profile, &rules, &pins)?;
     let nul = Sid::capability(NUL_CAPABILITY)?;
-    let mount_manager = match policy.realpath {
+    let mount_manager = match realpath {
         true => Some(Sid::capability(realpath::CAPABILITY)?),
         false => None,
     };

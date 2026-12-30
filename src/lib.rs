@@ -57,7 +57,17 @@ pub type ExitCode = u32;
 pub fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error> {
     policy.validate()?;
     command.validate()?;
-    sys::run(policy, command)
+    sys::run(policy, command, false)
+}
+
+/// [`run`], for a command that has to resolve paths on Windows (`realpath`,
+/// Rust's `canonicalize`), once an administrator has run [`allow_realpath`].
+/// It can then also list the disks with their letters, mounted folders and
+/// unique IDs. On macOS it is the same as [`run`].
+pub fn run_with_realpath(policy: &Policy, command: &Command) -> Result<ExitCode, Error> {
+    policy.validate()?;
+    command.validate()?;
+    sys::run(policy, command, true)
 }
 
 /// Remove the ACL entries that runs with `policy` add to its paths, and the
@@ -84,8 +94,8 @@ pub fn disallow_loopback() -> Result<(), Error> {
     sys::disallow_loopback()
 }
 
-/// Let runs with [`Policy::realpath`] resolve paths, which Windows refuses
-/// app containers. This needs an elevated process; do it once, at install
+/// Let [`run_with_realpath`] do what it says, which Windows refuses app
+/// containers. This needs an elevated process; do it once, at install
 /// time. It adds a scheduled task that does it again each time Windows
 /// starts, and lasts until [`disallow_realpath`]. When it fails, neither the
 /// permission nor the task stays.

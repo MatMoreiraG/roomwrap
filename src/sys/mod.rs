@@ -41,7 +41,11 @@ mod unsupported {
     const MESSAGE: &str =
         "roomwrap only confines commands on Windows and macOS; use bubblewrap (bwrap) on Linux";
 
-    pub(crate) fn run(_policy: &Policy, _command: &Command) -> Result<ExitCode, Error> {
+    pub(crate) fn run(
+        _policy: &Policy,
+        _command: &Command,
+        _realpath: bool,
+    ) -> Result<ExitCode, Error> {
         Err(Error::Unsupported(MESSAGE.to_string()))
     }
 

@@ -8,7 +8,7 @@
 //! mount manager, a device that Windows opens to every program except app
 //! containers. `realpath.ps1`, run once by an administrator, lets one
 //! capability read the device's attributes, which is all the question takes,
-//! and only the containers of runs that ask for it (`Policy::realpath`) hold
+//! and only the containers of runs that ask for it (`run_with_realpath`) hold
 //! that capability.
 //!
 //! The capability is not a secret: Windows derives its SID from the name, and
@@ -20,6 +20,7 @@
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
@@ -57,12 +58,17 @@ pub(crate) fn set(allow: bool) -> Result<(), Error> {
     let returned = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
     let system = system_dir(&buffer, returned as usize)
         .ok_or_else(|| Error::Setup("Windows did not give its system folder".to_string()))?;
+    run_script(&system, allow)
+}
+
+/// Run the script with the PowerShell in `system`, Windows' system folder.
+fn run_script(system: &Path, allow: bool) -> Result<(), Error> {
     let out = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
         .args(["-NoProfile", "-NonInteractive", "-Command"])
         .arg(format!("$allow = ${allow}\n{SCRIPT}"))
         .env_clear()
         .envs(system.parent().map(|root| ("SystemRoot", root)))
-        .current_dir(&system)
+        .current_dir(system)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| Error::Setup(format!("start Windows PowerShell: {e}")))?;
@@ -82,6 +88,23 @@ pub(crate) fn set(allow: bool) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::windows::appcontainer::Sid;
+    use windows_sys::Win32::Security::EqualSid;
+
+    #[test]
+    fn the_script_opens_the_device_to_the_capability_runs_hold() {
+        let start = SCRIPT.find("S-1-15-3-1024-").unwrap();
+        let sid = SCRIPT[start..].split('\'').next().unwrap();
+        let (named, given) = (Sid::capability(CAPABILITY), Sid::from_string(sid));
+        let (named, given) = (named.unwrap(), given.unwrap());
+        assert_ne!(unsafe { EqualSid(named.as_ptr(), given.as_ptr()) }, 0);
+    }
+
+    #[test]
+    fn a_powershell_that_is_not_there_is_an_error() {
+        let error = run_script(&std::env::temp_dir(), true).unwrap_err();
+        assert!(error.to_string().contains("start Windows PowerShell"));
+    }
 
     #[test]
     fn a_system_folder_windows_did_not_give_is_refused() {

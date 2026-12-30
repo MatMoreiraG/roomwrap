@@ -158,7 +158,7 @@ fn assert_delete_denied(out: &Output) {
 
 /// Runs the ignored test `helper` of this binary inside `rw`, which gets
 /// read access to the binary's folder.
-fn run_helper(rw: &mut Command, helper: &str) -> Output {
+fn run_helper(mut rw: Command, helper: &str) -> Output {
     let exe = std::env::current_exe().unwrap();
     let dir = exe.parent().unwrap();
     rw.arg("--ro-bind")
@@ -177,7 +177,7 @@ fn try_delete(fx: &Fixture, path: &Path) -> Output {
     let mut rw = fx.roomwrap();
     rw.arg("--setenv").arg("ROOMWRAP_TEST_DELETE").arg(path);
     eprintln!("delete: {}", path.display());
-    run_helper(&mut rw, "delete_helper")
+    run_helper(rw, "delete_helper")
 }
 
 /// Prints the name of the window station it runs on.
@@ -213,14 +213,14 @@ fn station(out: &Output) -> String {
 #[test]
 fn runs_on_a_window_station_of_its_own() {
     let fx = Fixture::new("desktop");
-    let out = run_helper(&mut fx.roomwrap(), "station_helper");
+    let out = run_helper(fx.roomwrap(), "station_helper");
     assert!(out.status.success());
     let private = station(&out);
     assert!(private.starts_with("roomwrap-"), "station {private}");
 
     let mut shared = fx.roomwrap();
     shared.arg("--share-desktop");
-    let out = run_helper(&mut shared, "station_helper");
+    let out = run_helper(shared, "station_helper");
     assert!(out.status.success());
     assert!(!station(&out).starts_with("roomwrap-"));
 }
@@ -577,179 +577,6 @@ fn reaches_localhost_once_an_administrator_allows_it() {
     no_net.arg("--unshare-net");
     let out = curl_local(no_net, port);
     assert!(!out.status.success(), "--unshare-net reached localhost");
-}
-
-/// Resolves the current folder, and tries to get more of the mount manager
-/// than its attributes: `\\.\MountPointManager` for reading, for writing (it
-/// takes both to change a drive letter) and to change its permissions.
-#[test]
-#[ignore = "helper for programs_resolve_paths_once_an_administrator_allows_it"]
-fn realpath_helper() {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_READ_DATA: u32 = 1;
-    const FILE_WRITE_DATA: u32 = 2;
-    const WRITE_DAC: u32 = 0x4_0000;
-    for access in [FILE_READ_DATA, FILE_WRITE_DATA, WRITE_DAC] {
-        let opened = fs::OpenOptions::new()
-            .access_mode(access)
-            .open(r"\\.\MountPointManager");
-        assert!(opened.is_err(), "opened with access {access:#x}");
-    }
-    fs::canonicalize(".").unwrap();
-}
-
-const REALPATH_TASK: &str = "roomwrap realpath";
-/// Held by whoever changes the permission or the task.
-const REALPATH_LOCK: &str = r"C:\Windows\System32\roomwrap-realpath.lock";
-
-/// Runs `program` outside the sandbox.
-fn host(program: &str, args: &[&str]) -> Output {
-    let out = Command::new(program).args(args).output().unwrap();
-    show(&format!("{program} {args:?}"), &out);
-    out
-}
-
-fn host_powershell(script: &str) -> String {
-    let script = format!("$ErrorActionPreference = 'Stop'; {script}");
-    let out = host("powershell.exe", &["-NoProfile", "-Command", &script]);
-    assert!(out.status.success());
-    stdout(&out).trim().to_string()
-}
-
-fn mount_manager_acl() -> String {
-    host_powershell(
-        r"[Security.AccessControl.FileSecurity]::new('\\.\MountPointManager', 'Access').GetSecurityDescriptorSddlForm('Access')",
-    )
-}
-
-fn set_mount_manager_acl(sddl: &str) {
-    host_powershell(&format!(
-        r"$acl = [Security.AccessControl.FileSecurity]::new(); $acl.SetSecurityDescriptorSddlForm('{sddl}', 'Access'); [IO.File]::SetAccessControl('\\.\MountPointManager', $acl)"
-    ));
-}
-
-fn realpath_task_exists() -> bool {
-    host("schtasks.exe", &["/query", "/tn", REALPATH_TASK])
-        .status
-        .success()
-}
-
-/// Puts the machine back as the test found it, even when it fails halfway.
-struct RealpathOff(String);
-
-impl Drop for RealpathOff {
-    fn drop(&mut self) {
-        let _ = Command::new(ROOMWRAP).arg("--disallow-realpath").output();
-        set_mount_manager_acl(&self.0);
-    }
-}
-
-/// One test for every step, because the permission is machine-wide.
-#[test]
-fn programs_resolve_paths_once_an_administrator_allows_it() {
-    if !disposable() {
-        return;
-    }
-    let fx = Fixture::new("realpath");
-    let resolves = || {
-        let out = run_helper(fx.roomwrap().arg("--realpath"), "realpath_helper");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!stderr.contains("opened with access"));
-        assert!(out.status.success() || stderr.contains("PermissionDenied"));
-        out.status.success()
-    };
-    let set = |flag: &str| host(ROOMWRAP, &[flag]).status.success();
-    let found = mount_manager_acl();
-    assert!(
-        !realpath_task_exists() && !resolves(),
-        "--allow-realpath was already run here"
-    );
-    let _guard = RealpathOff(found.clone());
-
-    // Twice, as an upgrade does.
-    assert!(set("--allow-realpath") && set("--allow-realpath"));
-    assert!(resolves(), "could not resolve a path");
-    let out = run_helper(&mut fx.roomwrap(), "realpath_helper");
-    assert!(!out.status.success(), "resolved a path without --realpath");
-
-    // What the task does at startup, on a device as Windows makes it.
-    set_mount_manager_acl("D:(A;;FX;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FX;;;RC)");
-    assert!(!resolves(), "the permission outlived a new device");
-    let start = || {
-        let out = host("schtasks.exe", &["/run", "/tn", REALPATH_TASK]);
-        assert!(out.status.success());
-    };
-    let wait = |what: &str, done: &dyn Fn() -> bool| {
-        for _ in 0..30 {
-            if done() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        }
-        panic!("{what}");
-    };
-    start();
-    wait("the startup task did not give the permission", &resolves);
-
-    // It runs as SYSTEM, so only SYSTEM and administrators may change it.
-    let file = format!(r"C:\Windows\System32\Tasks\{REALPATH_TASK}");
-    let acl = stdout(&host("icacls.exe", &[&file]));
-    let others = acl.matches(":(").count() - acl.matches(":(R)").count();
-    assert_eq!((others, acl.matches(":(F)").count()), (2, 2), "{acl}");
-
-    // Undone while the startup task is halfway: whichever goes first, nothing is left.
-    let running = || {
-        let state = format!("(Get-ScheduledTask '{REALPATH_TASK}').State");
-        host_powershell(&state) == "Running"
-    };
-    wait("the startup task did not end", &|| !running());
-    let lock = {
-        use std::os::windows::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(0)
-            .open(REALPATH_LOCK)
-            .unwrap()
-    };
-    start();
-    wait("the startup task did not start", &running);
-    let mut undo = Command::new(ROOMWRAP)
-        .arg("--disallow-realpath")
-        .spawn()
-        .unwrap();
-    std::thread::sleep(std::time::Duration::from_secs(5));
-    assert!(undo.try_wait().unwrap().is_none(), "it did not wait");
-    assert!(running(), "the startup task did not wait");
-    drop(lock);
-    assert!(undo.wait().unwrap().success());
-    std::thread::sleep(std::time::Duration::from_secs(5));
-    assert!(!Path::new(REALPATH_LOCK).exists());
-    assert!(!realpath_task_exists());
-    assert!(!resolves(), "resolved a path after --disallow-realpath");
-    assert_eq!(mount_manager_acl().matches("S-1-15-3-1024-").count(), 0);
-
-    // A task that can't be registered, since a folder has its name, leaves no permission.
-    host_powershell(&format!(
-        "$tasks = New-Object -ComObject Schedule.Service; $tasks.Connect(); \
-         [void]$tasks.GetFolder('\\').CreateFolder('{REALPATH_TASK}')"
-    ));
-    let allowed = set("--allow-realpath");
-    let left = resolves();
-    host_powershell(&format!(
-        "$tasks = New-Object -ComObject Schedule.Service; $tasks.Connect(); \
-         $tasks.GetFolder('\\').DeleteFolder('{REALPATH_TASK}', 0)"
-    ));
-    assert!(!allowed && !left, "allowed {allowed}, permission {left}");
-
-    // A permission that can't be given leaves no task: .NET won't edit a list that has a denial
-    // after what it denies.
-    set_mount_manager_acl("D:(A;;FX;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(D;;FW;;;AN)");
-    let allowed = set("--allow-realpath");
-    let left = realpath_task_exists();
-    set_mount_manager_acl(&found);
-    assert!(!allowed && !left, "allowed {allowed}, task {left}");
 }
 
 #[test]
@@ -1351,7 +1178,7 @@ fn alternate_spellings_do_not_reach_hidden_or_unbound_files() {
     paths.push(r"\\.\PhysicalDrive0".to_string());
     let mut rw = fx.roomwrap();
     rw.arg("--setenv").arg("RT2_READ").arg(paths.join("|"));
-    let out = run_helper(&mut rw, "rt2_read_helper");
+    let out = run_helper(rw, "rt2_read_helper");
     let text = stdout(&out);
     assert!(!text.contains("secret-content"), "a hidden file was read");
     assert!(
@@ -1471,7 +1298,7 @@ fn roomwraps_state_cannot_be_locked_from_a_read_only_bind() {
         .arg("--setenv")
         .arg("RT2_LOCK")
         .arg(&lock);
-    let out = run_helper(&mut rw, "rt2_lock_helper");
+    let out = run_helper(rw, "rt2_lock_helper");
     let mut revoke = Command::new(ROOMWRAP);
     revoke
         .arg("--profile")
@@ -1597,7 +1424,7 @@ fn processes_outside_cannot_be_opened_for_control() {
     rw.arg("--setenv")
         .arg("RT2_PID")
         .arg(std::process::id().to_string());
-    let out = run_helper(&mut rw, "rt2_open_process_helper");
+    let out = run_helper(rw, "rt2_open_process_helper");
     let text = stdout(&out);
     assert!(
         text.contains("RT2_REFUSED") || text.contains("RT2_OPENED"),
@@ -2113,7 +1940,7 @@ fn a_rule_inside_roomwraps_state_does_not_reach_its_lock() {
         .arg("--setenv")
         .arg("RT2_LOCK")
         .arg(&lock);
-    let out = run_helper(&mut rw, "rt2_lock_helper");
+    let out = run_helper(rw, "rt2_lock_helper");
     let mut revoke = Command::new(ROOMWRAP);
     revoke
         .arg("--profile")

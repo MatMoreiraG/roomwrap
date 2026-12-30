@@ -94,6 +94,8 @@ enum Action {
     Help,
     Version,
     Run(Policy, Command),
+    /// With `--realpath`.
+    RunWithRealpath(Policy, Command),
     Revoke(Policy),
     /// `true` for `--allow-loopback`, `false` for `--disallow-loopback`.
     Loopback(bool),
@@ -216,6 +218,7 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
     // Environment changes, kept in the order given, as bubblewrap applies them.
     let mut env_ops: Vec<EnvChange> = Vec::new();
     let mut revoke = false;
+    let mut realpath = false;
     let first = args.first().cloned().unwrap_or_default();
     let mut iter = args.into_iter();
     let mut argv: Vec<String> = Vec::new();
@@ -271,7 +274,7 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
             "--unshare-net" | "--unshare-all" => policy = policy.network(Network::Deny),
             "--share-net" => policy = policy.network(Network::Allow),
             "--share-desktop" => policy = policy.desktop(Desktop::Shared),
-            "--realpath" => policy = policy.realpath(true),
+            "--realpath" => realpath = true,
             "--new-session" => policy = policy.new_session(true),
             "--chdir" => chdir = Some(PathBuf::from(value(&mut iter, flag)?)),
             "--setenv" => {
@@ -328,7 +331,12 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
             EnvChange::Unset(key) => command.env_remove(key),
         };
     }
-    Ok((Action::Run(policy, command), warnings))
+    let run = if realpath {
+        Action::RunWithRealpath
+    } else {
+        Action::Run
+    };
+    Ok((run(policy, command), warnings))
 }
 
 /// The exit code for `result`, with its error on stderr.
@@ -339,6 +347,15 @@ fn finish(result: Result<(), roomwrap::Error>) -> ExitCode {
             eprintln!("roomwrap: {e}");
             ExitCode::from(ROOMWRAP_FAILURE)
         }
+    }
+}
+
+/// Ends roomwrap the way the command ended.
+fn ran(result: Result<roomwrap::ExitCode, roomwrap::Error>) -> ExitCode {
+    match result {
+        // Windows exit codes are 32-bit; std::process::exit keeps them whole.
+        Ok(code) => std::process::exit(code as i32),
+        Err(e) => finish(Err(e)),
     }
 }
 
@@ -376,11 +393,10 @@ fn main() -> ExitCode {
         Action::Loopback(false) => finish(roomwrap::disallow_loopback()),
         Action::Realpath(true) => finish(roomwrap::allow_realpath()),
         Action::Realpath(false) => finish(roomwrap::disallow_realpath()),
-        Action::Run(policy, command) => match roomwrap::run(&policy, &command) {
-            // Windows exit codes are 32-bit; std::process::exit keeps them whole.
-            Ok(code) => std::process::exit(code as i32),
-            Err(e) => finish(Err(e)),
-        },
+        Action::Run(policy, command) => ran(roomwrap::run(&policy, &command)),
+        Action::RunWithRealpath(policy, command) => {
+            ran(roomwrap::run_with_realpath(&policy, &command))
+        }
     }
 }
 
@@ -493,7 +509,7 @@ mod tests {
     fn realpath_is_asked_for() {
         assert_eq!(
             action(&["--realpath", "c"]),
-            Action::Run(Policy::new().realpath(true), Command::new("c"))
+            Action::RunWithRealpath(Policy::new(), Command::new("c"))
         );
     }
 
@@ -583,6 +599,16 @@ mod tests {
             parse(args(&["--unshare-net", "--disallow-loopback"])).unwrap_err(),
             "--disallow-loopback takes no other options"
         );
+        for rest in ["cmd", "--allow-loopback", "--realpath"] {
+            assert_eq!(
+                parse(args(&["--allow-realpath", rest])).unwrap_err(),
+                "--allow-realpath takes no other options"
+            );
+            assert_eq!(
+                parse(args(&[rest, "--disallow-realpath"])).is_err(),
+                rest != "cmd"
+            );
+        }
     }
 
     #[test]
@@ -598,7 +624,14 @@ mod tests {
         if cfg!(any(windows, target_os = "macos")) {
             return;
         }
-        let err = roomwrap::run(&Policy::new(), &Command::new("true")).unwrap_err();
-        assert!(matches!(err, roomwrap::Error::Unsupported(_)));
+        let (policy, command) = (Policy::new(), Command::new("true"));
+        for err in [
+            roomwrap::run(&policy, &command).unwrap_err(),
+            roomwrap::run_with_realpath(&policy, &command).unwrap_err(),
+            roomwrap::allow_realpath().unwrap_err(),
+            roomwrap::disallow_realpath().unwrap_err(),
+        ] {
+            assert!(matches!(err, roomwrap::Error::Unsupported(_)));
+        }
     }
 }
