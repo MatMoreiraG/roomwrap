@@ -498,7 +498,7 @@ fn as_system(script: &str) {
          [IO.File]::WriteAllText('{0}.new', $result); [IO.File]::Move('{0}.new', '{0}')",
         done.display()
     );
-    fs::write(&file, script).unwrap();
+    fs::write(&file, &script).unwrap();
     let run = format!(
         "powershell.exe -NoProfile -ExecutionPolicy Bypass -File {}",
         file.display()
