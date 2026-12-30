@@ -495,7 +495,7 @@ fn network_is_on_by_default() {
 /// Whether this machine was given to the tests whole, which some need because they change it for
 /// every program and user. CI says so. It takes an administrator too.
 fn disposable() -> bool {
-    let disposable = std::env::var_os("ROOMWRAP_TEST_DISPOSABLE").is_some();
+    let disposable = std::env::var_os("ROOMWRAP_TEST_DISPOSABLE").is_some_and(|set| set == "1");
     if !disposable {
         eprintln!("skipping: changes the whole machine, see Development in README.md");
     }

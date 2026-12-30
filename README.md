@@ -160,9 +160,9 @@ roomwrap --allow-realpath
 
 After that, a run with `--realpath` can resolve paths. Other runs stay as they were.
 
-Such a command can also list your disks: their letters, mounted folders and unique IDs, which are enough to recognize the machine. It can't open or change anything on them. Under the hood, app containers with one capability, which roomwrap gives only to runs with `--realpath`, may read the attributes of the device that knows (`\\.\MountPointManager`). The capability isn't secret, so another program of yours could start an app container with it too. It would gain nothing, since programs outside a sandbox can already ask the device.
+Such a command can also list your disks: their letters, the full paths they are mounted at and their unique IDs. That is enough to recognize the machine, and for a USB disk it includes the maker, model and serial number. It can't open or change anything on them. Under the hood, app containers with one capability, which roomwrap gives only to runs with `--realpath`, may read the attributes of the device that knows (`\\.\MountPointManager`). The capability isn't secret, so another program of yours could start an app container with it too. It would gain nothing, since programs outside a sandbox can already ask the device.
 
-Windows is expected to forget the permission when it restarts, so this also adds a scheduled task, `roomwrap realpath`, that runs as SYSTEM each time Windows starts. If either can't be set up, neither stays. `roomwrap --disallow-realpath` removes both.
+Windows is expected to forget the permission when it restarts, so this also adds a scheduled task, `roomwrap realpath`, that runs as SYSTEM each time Windows starts. If either can't be set up, the other is undone. `roomwrap --disallow-realpath` removes both, and leaves an empty file, `roomwrap-realpath.lock`, in `System32`.
 
 ### From Rust
 
@@ -264,7 +264,7 @@ cargo test
 
 On Linux this runs only the unit tests. On Windows and macOS it also runs the end-to-end tests in [tests/windows_sandbox.rs](tests/windows_sandbox.rs) and [tests/macos_sandbox.rs](tests/macos_sandbox.rs), which start real commands and check what happened to the real files.
 
-The Windows tests for `--allow-loopback` and `--allow-realpath` change the whole machine and need an administrator, so they skip unless `ROOMWRAP_TEST_DISPOSABLE` is set. CI sets it. Set it only on a machine you can throw away: they put back what they found, but one that is killed halfway doesn't.
+The Windows tests for `--allow-loopback` and `--allow-realpath` change the whole machine and need an administrator, so they skip unless `ROOMWRAP_TEST_DISPOSABLE` is `1`. CI sets it. Set it only on a machine you can throw away: they put back what they found, but one that is killed halfway doesn't.
 
 You can type-check both backends from Linux:
 

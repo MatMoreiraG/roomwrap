@@ -15,8 +15,9 @@
 //! any program outside a sandbox can start an app container of its own with
 //! it. That program can already ask the device itself, so it gains nothing,
 //! but the entry is not roomwrap's alone. What it opens is every query the
-//! device answers without read or write access: the letters and mounted
-//! folders of the disks, and their unique IDs.
+//! device answers without read or write access: the letters of the disks, the
+//! paths they are mounted at, and their unique IDs, which for a USB disk are
+//! its maker, model and serial number.
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -48,8 +49,8 @@ fn system_dir(buffer: &[u16], returned: usize) -> Option<PathBuf> {
 }
 
 /// Open the device (or, with `allow` false, close it again), now and at
-/// every start of Windows. When opening it fails, it is left closed. Needs an
-/// administrator.
+/// every start of Windows. When a step of opening it fails, the others are
+/// undone. Needs an administrator.
 pub(crate) fn set(allow: bool) -> Result<(), Error> {
     // This runs elevated, so nothing in it may come from the environment or
     // the current folder, which are the user's: PowerShell loads code that
