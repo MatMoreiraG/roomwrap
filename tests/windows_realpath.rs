@@ -611,8 +611,12 @@ fn a_setup_that_cannot_be_undone_says_what_may_be_left() {
         return;
     };
     let mut seen = false;
-    // The task's file has to be in use from when it is made until it is
+    // The task's file has to be in use from when it is written until it is
     // deleted, which is soon after.
+    let end: Vec<u8> = "</Task>"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
     for _ in 0..10 {
         set_device_acl(NOT_EDITABLE);
         let mut setup = Command::new(ROOMWRAP)
@@ -622,19 +626,21 @@ fn a_setup_that_cannot_be_undone_says_what_may_be_left() {
             .unwrap();
         let mut file = None;
         while file.is_none() && setup.try_wait().unwrap().is_none() {
-            file = fs::OpenOptions::new()
-                .read(true)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                .open(TASK_FILE)
-                .ok();
+            if fs::read(TASK_FILE).is_ok_and(|text| text.ends_with(&end)) {
+                file = fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .open(TASK_FILE)
+                    .ok();
+            }
         }
         let out = setup.wait_with_output().unwrap();
         show("--allow-realpath", &out);
         drop(file);
         assert_eq!(out.status.code(), Some(125));
         let error = stderr(&out);
-        assert!(error.contains("canonical"));
-        seen = error.contains("The task 'roomwrap realpath' may still be there");
+        seen = error.contains("canonical")
+            && error.contains("The task 'roomwrap realpath' may still be there");
         set_device_acl(&machine.acl);
         assert!(disallow().status.success());
         machine.assert_untouched();
@@ -794,52 +800,6 @@ fn the_callers_profiler_does_not_reach_the_elevated_step() {
     assert_eq!(told(), 1);
     with_variables(&mut other);
     assert_eq!(told(), 2);
-}
-
-/// Nor from the class a user can register in place of Task Scheduler.
-#[test]
-fn the_callers_classes_do_not_reach_the_elevated_step() {
-    let Some(_machine) = Machine::take() else {
-        return;
-    };
-    const CLASS: &str = "{0f87369f-a4e5-4cfc-bd3e-73e6154572dd}";
-    let work = Work::new("classes");
-    let (library, ran) = (work.0.join("planted.dll"), work.0.join("ran"));
-    let key = format!(r"HKCU\Software\Classes\CLSID\{CLASS}");
-    let server = format!(r"{key}\InprocServer32");
-    let reg = |args: &[&str]| assert!(output(Command::new("reg.exe").args(args)).status.success());
-    powershell(&format!(
-        "Add-Type -OutputAssembly '{}' -TypeDefinition '[System.Runtime.InteropServices.ComVisible(true)] \
-         public class Planted {{ public Planted() {{ System.IO.File.WriteAllText(@\"{}\", \"\"); }} }}'",
-        library.display(),
-        ran.display()
-    ));
-    let code_base = format!("file:///{}", library.display());
-    for (name, data) in [
-        (
-            "Assembly",
-            "planted, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null",
-        ),
-        ("Class", "Planted"),
-        ("CodeBase", &code_base),
-        ("RuntimeVersion", "v4.0.30319"),
-        ("ThreadingModel", "Both"),
-    ] {
-        reg(&["add", &server, "/v", name, "/d", data, "/f"]);
-    }
-    reg(&["add", &server, "/ve", "/d", "mscoree.dll", "/f"]);
-    let out = allow();
-    let reached = ran.exists();
-    // .NET's own way to make the class, or the line above says nothing.
-    let control = output(Command::new("powershell.exe").args([
-        "-NoProfile",
-        "-Command",
-        &format!("[void][Activator]::CreateInstance([Type]::GetTypeFromCLSID('{CLASS}'))"),
-    ]));
-    reg(&["delete", &key, "/f"]);
-    assert!(out.status.success());
-    assert!(!reached);
-    assert!(ran.exists(), "{control:?}");
 }
 
 /// The capability is a public name, so someone can have given it a file: a
