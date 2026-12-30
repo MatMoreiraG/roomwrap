@@ -28,6 +28,7 @@ const TASK: &str = "roomwrap realpath";
 const LOCK: &str = r"C:\Windows\System32\roomwrap-realpath.lock";
 /// The device's entry for the capability: read its attributes, and wait on it.
 const ENTRY: &str = "(A;;0x100080;;;S-1-15-3-1024-3926530552-1805857057-4201131974-2352482112-2310903605-3400573967-3534289078-572543436)";
+const FILE_SHARE_READ: u32 = 1;
 /// The device's permission list as Windows makes it.
 const NEW_DEVICE: &str = "D:(A;;FX;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FX;;;RC)";
 /// A permission list .NET won't edit: it has a denial after what it denies.
@@ -516,36 +517,47 @@ fn as_system(script: &str) {
     assert_eq!(fs::read_to_string(&done).unwrap(), "done", "{script}");
 }
 
-/// The task and the permission are undone one by one: when the first fails,
-/// the second is still undone, and the failure is told.
+/// Anyone who can make a task under this name can close it to administrators.
 #[test]
-fn a_task_that_cannot_be_changed_still_loses_the_permission() {
-    /// Even when the test fails halfway.
-    struct Delete;
-    impl Drop for Delete {
-        fn drop(&mut self) {
-            as_system(&format!("$tasks.DeleteTask('{TASK}', 0)"));
-        }
-    }
-
+fn a_task_closed_to_administrators_can_be_undone_and_replaced() {
     let Some(machine) = Machine::take() else {
         return;
     };
     for change in [disallow, allow] {
         assert!(allow().status.success());
-        let delete = Delete;
         as_system(&format!(
             "$tasks.GetTask('{TASK}').SetSecurityDescriptor('O:SYG:SYD:P(A;;FA;;;SY)(A;;FR;;;BA)', 0)"
         ));
-        scheduler(&format!(
-            "$tasks.GetTask('{TASK}').GetSecurityDescriptor(7); (Get-Acl 'C:\\Windows\\System32\\Tasks\\{TASK}').Sddl"
-        ));
+        assert!(change().status.success());
+        if task_exists() {
+            assert_task_is_only_administrators();
+        }
+        assert!(disallow().status.success());
+        machine.assert_untouched();
+    }
+}
+
+/// The task and the permission are undone one by one: when the first fails,
+/// the second is still undone, and the failure is told.
+#[test]
+fn a_task_that_cannot_be_removed_still_loses_the_permission() {
+    let Some(machine) = Machine::take() else {
+        return;
+    };
+    for change in [disallow, allow] {
+        assert!(allow().status.success());
+        // Its file is in use.
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(format!(r"C:\Windows\System32\Tasks\{TASK}"))
+            .unwrap();
         let out = change();
-        let (acl, task) = (device_acl(), task_exists());
-        drop(delete);
+        let acl = device_acl();
+        drop(file);
         assert_eq!(out.status.code(), Some(125));
-        assert!(task, "it could be changed");
         assert_eq!(acl, machine.acl);
+        assert!(disallow().status.success());
         machine.assert_untouched();
     }
 }
