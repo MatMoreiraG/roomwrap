@@ -492,8 +492,10 @@ fn as_system(script: &str) {
     let work = Work::new("system");
     let (file, done) = (work.0.join("run.ps1"), work.0.join("done"));
     let script = format!(
-        "$service = New-Object -ComObject Schedule.Service; $service.Connect(); \
-         $tasks = $service.GetFolder('\\'); {script}; Set-Content '{}' done",
+        "$ErrorActionPreference = 'Stop'; $result = 'done'; try {{ \
+         $service = New-Object -ComObject Schedule.Service; $service.Connect(); \
+         $tasks = $service.GetFolder('\\'); {script} }} catch {{ $result = \"$_\" }}; \
+         [IO.File]::WriteAllText('{0}.new', $result); [IO.File]::Move('{0}.new', '{0}')",
         done.display()
     );
     fs::write(&file, script).unwrap();
@@ -511,6 +513,7 @@ fn as_system(script: &str) {
     schtasks(&["/run", "/tn", HELPER]);
     wait("the helper did not end", || done.exists());
     schtasks(&["/delete", "/f", "/tn", HELPER]);
+    assert_eq!(fs::read_to_string(&done).unwrap(), "done", "{script}");
 }
 
 /// The task and the permission are undone one by one: when the first fails,
@@ -533,6 +536,9 @@ fn a_task_that_cannot_be_changed_still_loses_the_permission() {
         let delete = Delete;
         as_system(&format!(
             "$tasks.GetTask('{TASK}').SetSecurityDescriptor('O:SYG:SYD:P(A;;FA;;;SY)(A;;FR;;;BA)', 0)"
+        ));
+        scheduler(&format!(
+            "$tasks.GetTask('{TASK}').GetSecurityDescriptor(7); (Get-Acl 'C:\\Windows\\System32\\Tasks\\{TASK}').Sddl"
         ));
         let out = change();
         let (acl, task) = (device_acl(), task_exists());

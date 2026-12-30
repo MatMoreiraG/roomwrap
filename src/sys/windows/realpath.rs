@@ -52,9 +52,7 @@ fn system_dir(buffer: &[u16], returned: usize) -> Option<PathBuf> {
 /// every start of Windows. When a step of opening it fails, the others are
 /// undone. Needs an administrator.
 pub(crate) fn set(allow: bool) -> Result<(), Error> {
-    // This runs elevated, so nothing in it may come from the environment or
-    // the current folder, which are the user's: PowerShell loads code that
-    // variables such as COR_PROFILER name.
+    // From Windows, not the environment, which is the user's.
     let mut buffer = [0u16; 260];
     let returned = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
     let system = system_dir(&buffer, returned as usize)
@@ -63,12 +61,17 @@ pub(crate) fn set(allow: bool) -> Result<(), Error> {
 }
 
 /// Run the script with the PowerShell in `system`, Windows' system folder.
+///
+/// It runs elevated, so it gets neither the environment nor the current
+/// folder, which are the user's. .NET would also load a profiler that the
+/// user's part of the registry names, unless a variable says not to.
 fn run_script(system: &Path, allow: bool) -> Result<(), Error> {
     let out = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
         .args(["-NoProfile", "-NonInteractive", "-Command"])
         .arg(format!("$allow = ${allow}\n{SCRIPT}"))
         .env_clear()
         .envs(system.parent().map(|root| ("SystemRoot", root)))
+        .env("COR_ENABLE_PROFILING", "0")
         .current_dir(system)
         .stdin(Stdio::null())
         .output()
