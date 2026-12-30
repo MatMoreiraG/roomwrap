@@ -626,7 +626,8 @@ fn a_setup_that_cannot_be_undone_says_what_may_be_left() {
             .unwrap();
         let mut file = None;
         while file.is_none() && setup.try_wait().unwrap().is_none() {
-            if fs::read(TASK_FILE).is_ok_and(|text| text.ends_with(&end)) {
+            if fs::read(TASK_FILE).is_ok_and(|text| text.windows(end.len()).any(|part| part == end))
+            {
                 file = fs::OpenOptions::new()
                     .read(true)
                     .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
