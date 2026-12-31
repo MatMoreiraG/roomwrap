@@ -39,6 +39,7 @@ const TABLE: &[(&str, &str)] = &[
     ("ro-bind w/a, bind w", "wwww"),
     ("bind w, tmpfs w/a, bind w/a/b, remount-ro w", "r-wr"),
     ("bind w/a, bind w, tmpfs w/a, remount-ro w", "r--r"),
+    ("bind w, tmpfs w/a, remount-ro w/a", "w--w"),
     ("bind w, remount-ro w, bind w", "wwww"),
     ("tmpfs w, ro-bind w/a, bind w/a/b", "-rw-"),
     ("ro-bind w/c", "---r"),

@@ -1007,7 +1007,9 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
     let fds_ptr = fds.as_mut_ptr() as usize;
     let fds_bytes = (fds.capacity() * std::mem::size_of::<libc::proc_fdinfo>()) as libc::c_int;
     let cwd = match &command.cwd {
-        Some(dir) => dir.clone(),
+        Some(dir) => std::fs::metadata(dir)
+            .map(|_| dir.clone())
+            .map_err(|e| Error::InvalidPolicy(format!("--chdir {}: {e}", dir.display())))?,
         None => {
             std::env::current_dir().map_err(|e| Error::Setup(format!("the current folder: {e}")))?
         }

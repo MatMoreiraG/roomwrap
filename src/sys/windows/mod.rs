@@ -42,6 +42,8 @@ mod winutil;
 use std::ffi::c_void;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use super::fault;
 use crate::Access;
@@ -342,27 +344,26 @@ struct Container {
 impl Container {
     fn create(policy: &Policy) -> Result<Self, Error> {
         // With the network on, use a name `allow_loopback` may have exempted.
-        let slot = match policy.network {
+        let mut slot = match policy.network {
             Network::Allow => loopback::take_slot(),
             Network::Deny => None,
         };
         // A profile is only ever used by the run that made it: a name already
         // taken is never reused, and only this run's profile is deleted.
-        for attempt in 0..8u32 {
+        for _ in 0..8 {
+            // Runs on two threads can read the same time.
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or_default();
-            let seed = format!("{}-{nanos}-{attempt}", std::process::id());
+            let seed = format!("{}-{nanos}-{n}", std::process::id());
             let digest = sha2::Sha256::digest(seed.as_bytes());
             let run_id: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+            let slot = slot.take();
             let name = match &slot {
-                Some(slot) => {
-                    // A profile left by a run that was killed: the slot is
-                    // held, so no other run uses it. Start clean.
-                    appcontainer::delete_container(&slot.name)?;
-                    slot.name.clone()
-                }
+                Some(slot) => slot.name.clone(),
                 None => policy.container_name(&run_id),
             };
             if let Some(sid) = Sid::new_container(&name)? {
@@ -454,7 +455,9 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
         .collect();
     let acls = run_acls(&rules, &rule_caps, &held, &pins)?;
 
-    unsafe { acl::allow_null_device(nul.as_ptr()) }.map_err(|e| Error::Setup(format!("{e:#}")))?;
+    if let Err(e) = unsafe { acl::allow_null_device(nul.as_ptr()) } {
+        eprintln!("roomwrap: warning: the command may not be able to use NUL: {e:#}");
+    }
     let mut caps: Vec<*mut c_void> = rule_caps.iter().map(|(_, sid)| sid.as_ptr()).collect();
     caps.push(nul.as_ptr());
     caps.extend(network.iter().map(Sid::as_ptr));

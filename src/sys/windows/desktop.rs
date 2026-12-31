@@ -10,10 +10,15 @@
 //! windows, read or set their clipboard, or put a window in front of them.
 //! Only the user, SYSTEM and the run's container get access to it, and it
 //! goes away when its last handle closes.
+//!
+//! Only an administrator may name a window station. Anyone else gets the one
+//! Windows keeps for programs of their logon that are not on the screen. Runs
+//! share it, each on a desktop of its own.
 
 use std::ffi::c_void;
 
 use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::HLOCAL;
@@ -21,23 +26,31 @@ use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::Authorization::SDDL_REVISION_1;
+use windows_sys::Win32::Security::Authorization::SE_WINDOW_OBJECT;
 use windows_sys::Win32::Security::GetTokenInformation;
+use windows_sys::Win32::Security::LABEL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Security::SetUserObjectSecurity;
 use windows_sys::Win32::Security::TOKEN_QUERY;
 use windows_sys::Win32::Security::TOKEN_USER;
 use windows_sys::Win32::Security::TokenUser;
+use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC, WRITE_OWNER};
 use windows_sys::Win32::System::StationsAndDesktops::CloseDesktop;
 use windows_sys::Win32::System::StationsAndDesktops::CloseWindowStation;
 use windows_sys::Win32::System::StationsAndDesktops::CreateDesktopW;
 use windows_sys::Win32::System::StationsAndDesktops::CreateWindowStationW;
 use windows_sys::Win32::System::StationsAndDesktops::GetProcessWindowStation;
+use windows_sys::Win32::System::StationsAndDesktops::GetUserObjectInformationW;
 use windows_sys::Win32::System::StationsAndDesktops::HDESK;
 use windows_sys::Win32::System::StationsAndDesktops::HWINSTA;
 use windows_sys::Win32::System::StationsAndDesktops::SetProcessWindowStation;
+use windows_sys::Win32::System::StationsAndDesktops::UOI_NAME;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::Threading::OpenProcessToken;
 
 use super::super::fault::step;
+use super::acl;
+use super::carve::Lock;
 use super::winutil::format_last_error;
 use super::winutil::to_wide;
 use crate::Error;
@@ -47,6 +60,10 @@ const GENERIC_ALL: u32 = 0x1000_0000;
 const CWF_CREATE_ONLY: u32 = 1;
 /// `WINSTA_ALL_ACCESS`.
 const WINSTA_ALL_ACCESS: u32 = 0x37F;
+/// What a program needs of a window station to start on it: to read what it
+/// is, list its desktops and use its atoms. Not to use its clipboard, make
+/// desktops on it or end the session.
+const STATION_USE: u32 = READ_CONTROL | 0x1 | 0x2 | 0x20 | 0x100 | 0x200;
 
 fn last_error(what: &str) -> Error {
     let code = unsafe { GetLastError() } as i32;
@@ -101,17 +118,17 @@ fn user_sid() -> Result<String, Error> {
     sid_string(user.User.Sid)
 }
 
-/// A security descriptor that gives the user, SYSTEM and the container
-/// full access, and the low integrity label the container runs at.
+/// A security descriptor that gives the user, SYSTEM and the container, if
+/// any, full access, and the low integrity label containers run at.
 struct Descriptor(*mut c_void);
 
 impl Descriptor {
-    fn new(container: *mut c_void) -> Result<Self, Error> {
-        let sddl = format!(
-            "D:P(A;;GA;;;SY)(A;;GA;;;{})(A;;GA;;;{})S:(ML;;NW;;;LW)",
-            user_sid()?,
-            sid_string(container)?
-        );
+    fn new(container: Option<*mut c_void>) -> Result<Self, Error> {
+        let mut sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;{})", user_sid()?);
+        if let Some(sid) = container {
+            sddl += &format!("(A;;GA;;;{})", sid_string(sid)?);
+        }
+        sddl += "S:(ML;;NW;;;LW)";
         let wide = to_wide(&sddl);
         let mut sd: *mut c_void = std::ptr::null_mut();
         if unsafe {
@@ -127,6 +144,14 @@ impl Descriptor {
         }
         Ok(Self(sd))
     }
+
+    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
+    }
 }
 
 impl Drop for Descriptor {
@@ -135,9 +160,79 @@ impl Drop for Descriptor {
     }
 }
 
+/// A window station, closed when dropped.
+struct Station {
+    handle: HWINSTA,
+    /// The container to take off it then, if other runs may stay on it.
+    guest: Option<*mut c_void>,
+}
+
+impl Station {
+    /// The one of this logon for programs that are not on the screen, opened
+    /// to `container`. Another run, or another program, may be on it.
+    fn of_logon(container: *mut c_void) -> Result<Self, Error> {
+        let descriptor = Descriptor::new(None)?;
+        let handle = unsafe {
+            CreateWindowStationW(
+                std::ptr::null(),
+                0,
+                WINSTA_ALL_ACCESS | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+                &descriptor.attributes(),
+            )
+        };
+        if handle.is_null() {
+            return Err(last_error("CreateWindowStationW"));
+        }
+        let station = Self {
+            handle,
+            guest: Some(container),
+        };
+        station.allow(container, STATION_USE)?;
+        // The label, in case another program made it.
+        if unsafe { SetUserObjectSecurity(handle, &LABEL_SECURITY_INFORMATION, descriptor.0) } == 0
+        {
+            return Err(last_error("SetUserObjectSecurity"));
+        }
+        Ok(station)
+    }
+
+    /// Give `container` this access to it, and no other.
+    fn allow(&self, container: *mut c_void, access: u32) -> Result<(), Error> {
+        // The DACL is read, changed and written back.
+        let _lock = Lock::take().map_err(|e| Error::Setup(format!("lock: {e:#}")))?;
+        unsafe { acl::allow_on_handle(self.handle, SE_WINDOW_OBJECT, container, access, true) }
+            .map_err(|e| Error::Setup(format!("the window station: {e:#}")))
+    }
+}
+
+impl Drop for Station {
+    fn drop(&mut self) {
+        if let Some(container) = self.guest {
+            // The container is gone in a moment, and with it the use of this.
+            let _ = self.allow(container, 0);
+        }
+        unsafe { CloseWindowStation(self.handle) };
+    }
+}
+
+/// The name of a window station.
+fn station_name(station: HWINSTA) -> Result<String, Error> {
+    let mut name = [0u16; 256];
+    let mut len = 0u32;
+    let size = std::mem::size_of_val(&name) as u32;
+    if unsafe {
+        GetUserObjectInformationW(station, UOI_NAME, name.as_mut_ptr().cast(), size, &mut len)
+    } == 0
+    {
+        return Err(last_error("GetUserObjectInformationW"));
+    }
+    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    Ok(String::from_utf16_lossy(&name[..len]))
+}
+
 /// The run's window station and desktop, closed when dropped.
 pub(crate) struct PrivateDesktop {
-    station: HWINSTA,
+    _station: Station,
     desktop: HDESK,
     /// `station\desktop`, NUL-terminated, for `STARTUPINFO.lpDesktop`.
     name: Vec<u16>,
@@ -148,24 +243,28 @@ impl PrivateDesktop {
     /// `container` can use.
     pub(crate) fn create(run_id: &str, container: *mut c_void) -> Result<Self, Error> {
         step("make the desktop").map_err(|e| Error::Setup(e.to_string()))?;
-        let descriptor = Descriptor::new(container)?;
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor.0,
-            bInheritHandle: 0,
-        };
-        let station_name = format!("roomwrap-{run_id}");
-        let station = unsafe {
+        let descriptor = Descriptor::new(Some(container))?;
+        let attributes = descriptor.attributes();
+        let run_name = format!("roomwrap-{run_id}");
+        let handle = unsafe {
             CreateWindowStationW(
-                to_wide(&station_name).as_ptr(),
+                to_wide(&run_name).as_ptr(),
                 CWF_CREATE_ONLY,
                 WINSTA_ALL_ACCESS,
                 &attributes,
             )
         };
-        if station.is_null() {
+        let station = if !handle.is_null() {
+            Station {
+                handle,
+                guest: None,
+            }
+        } else if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+            Station::of_logon(container)?
+        } else {
             return Err(last_error("CreateWindowStationW"));
-        }
+        };
+        let name = station_name(station.handle)?;
         // A desktop is made on the calling process's window station, so
         // switch to the new one for the call and back right after. The
         // station is the whole process's: runs on other threads wait.
@@ -173,18 +272,14 @@ impl PrivateDesktop {
         let _switch = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
         let ours = unsafe { GetProcessWindowStation() };
         if ours.is_null() {
-            let err = last_error("GetProcessWindowStation");
-            unsafe { CloseWindowStation(station) };
-            return Err(err);
+            return Err(last_error("GetProcessWindowStation"));
         }
-        if unsafe { SetProcessWindowStation(station) } == 0 {
-            let err = last_error("SetProcessWindowStation");
-            unsafe { CloseWindowStation(station) };
-            return Err(err);
+        if unsafe { SetProcessWindowStation(station.handle) } == 0 {
+            return Err(last_error("SetProcessWindowStation"));
         }
         let desktop = unsafe {
             CreateDesktopW(
-                to_wide("Default").as_ptr(),
+                to_wide(&run_name).as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
                 0,
@@ -196,18 +291,15 @@ impl PrivateDesktop {
         let back_err = (unsafe { SetProcessWindowStation(ours) } == 0)
             .then(|| last_error("SetProcessWindowStation"));
         if let Some(err) = desktop_err.or(back_err) {
-            unsafe {
-                if !desktop.is_null() {
-                    CloseDesktop(desktop);
-                }
-                CloseWindowStation(station);
+            if !desktop.is_null() {
+                unsafe { CloseDesktop(desktop) };
             }
             return Err(err);
         }
         Ok(Self {
-            station,
+            _station: station,
             desktop,
-            name: to_wide(format!("{station_name}\\Default")),
+            name: to_wide(format!("{name}\\{run_name}")),
         })
     }
 
@@ -219,9 +311,6 @@ impl PrivateDesktop {
 
 impl Drop for PrivateDesktop {
     fn drop(&mut self) {
-        unsafe {
-            CloseDesktop(self.desktop);
-            CloseWindowStation(self.station);
-        }
+        unsafe { CloseDesktop(self.desktop) };
     }
 }

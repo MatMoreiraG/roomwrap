@@ -139,7 +139,7 @@ fn fallback(flag: &str) -> Option<(usize, Fallback)> {
         }
         "--overlay-src" | "--tmp-overlay" => (1, Refuse("no overlay mounts here")),
         "--ro-overlay" => (1, Refuse("no overlay mounts here")),
-        "--overlay" => (2, Refuse("no overlay mounts here")),
+        "--overlay" => (3, Refuse("no overlay mounts here")),
         _ => return None,
     })
 }
@@ -440,6 +440,23 @@ mod tests {
     }
 
     #[test]
+    fn source_and_destination_may_be_two_names_of_one_path() {
+        let dir = std::env::temp_dir().display().to_string();
+        let same = format!("{dir}/.");
+        let parsed = action(&["--bind", &same, &dir, "c"]);
+        assert_eq!(
+            parsed,
+            Action::Run(Policy::new().bind(&same), Command::new("c"))
+        );
+        let exe = std::env::current_exe().unwrap().display().to_string();
+        for (src, dest) in [(&dir, &exe), (&"no-such-a".into(), &"no-such-b".into())] {
+            assert!(parse(args(&["--bind", src, dest, "c"])).is_err());
+        }
+        assert_eq!(lexical_key("/"), "/");
+        assert_eq!(lexical_key("/a//"), "/a");
+    }
+
+    #[test]
     fn try_variants_skip_missing_sources() {
         let missing = r"Z:\roomwrap-does-not-exist\x";
         assert_eq!(
@@ -625,12 +642,11 @@ mod tests {
                 continue;
             }
             seen += 1;
-            // Values are in capitals, one space apart; the rest describes.
-            let given = line.trim_start().split("  ").next().unwrap();
-            let values = given
-                .split(' ')
-                .skip(1)
-                .filter(|w| w.len() > 1 && w.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
+            // Values are in capitals right after the name; the rest describes.
+            let values = words
+                .take_while(|w| {
+                    w.len() > 1 && w.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+                })
                 .count();
             let mut full = vec![flag.to_string()];
             full.extend(std::iter::repeat_n(".".to_string(), values));

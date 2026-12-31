@@ -33,7 +33,17 @@ use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::JobObjects::CreateJobObjectW;
 use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
 use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_DESKTOP;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_DISPLAYSETTINGS;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_EXITWINDOWS;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_GLOBALATOMS;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_HANDLES;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_READCLIPBOARD;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_WRITECLIPBOARD;
+use windows_sys::Win32::System::JobObjects::JOBOBJECT_BASIC_UI_RESTRICTIONS;
 use windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
+use windows_sys::Win32::System::JobObjects::JobObjectBasicUIRestrictions;
 use windows_sys::Win32::System::JobObjects::JobObjectExtendedLimitInformation;
 use windows_sys::Win32::System::JobObjects::SetInformationJobObject;
 use windows_sys::Win32::System::JobObjects::TerminateJobObject;
@@ -76,8 +86,9 @@ fn last_error() -> String {
 }
 
 /// A job that kills every process in it once its last handle closes, so
-/// nothing the command started outlives the run.
-fn create_kill_on_close_job() -> Result<OwnedHandle, Error> {
+/// nothing the command started outlives the run. With `off_screen`
+/// they also get no clipboard and only their own atoms and windows.
+fn create_job(off_screen: bool) -> Result<OwnedHandle, Error> {
     let job = OwnedHandle(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) });
     if job.0.is_null() {
         return Err(Error::Setup(format!("CreateJobObjectW: {}", last_error())));
@@ -98,6 +109,32 @@ fn create_kill_on_close_job() -> Result<OwnedHandle, Error> {
             "SetInformationJobObject: {}",
             last_error()
         )));
+    }
+    if off_screen {
+        let limits = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+            UIRestrictionsClass: JOB_OBJECT_UILIMIT_DESKTOP
+                | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                | JOB_OBJECT_UILIMIT_EXITWINDOWS
+                | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                | JOB_OBJECT_UILIMIT_HANDLES
+                | JOB_OBJECT_UILIMIT_READCLIPBOARD
+                | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                | JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+        };
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectBasicUIRestrictions,
+                &limits as *const _ as *const c_void,
+                std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(Error::Setup(format!(
+                "SetInformationJobObject: {}",
+                last_error()
+            )));
+        }
     }
     Ok(job)
 }
@@ -171,10 +208,18 @@ impl Drop for Interruptible {
 struct StdHandles {
     handles: [HANDLE; 3],
     before: Vec<(HANDLE, u32)>,
+    /// They are the whole process's, so runs on other threads wait.
+    _turn: std::sync::MutexGuard<'static, ()>,
 }
 
 impl StdHandles {
+    fn turn() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn take() -> Self {
+        let _turn = Self::turn();
         let mut before = Vec::new();
         let handles = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|which| {
             let handle = unsafe { GetStdHandle(which) };
@@ -195,7 +240,11 @@ impl StdHandles {
             }
             handle
         });
-        Self { handles, before }
+        Self {
+            handles,
+            before,
+            _turn,
+        }
     }
 }
 
@@ -381,7 +430,7 @@ pub(crate) unsafe fn run_in_container(
     new_session: bool,
 ) -> Result<u32, Error> {
     step("make the job").map_err(|e| Error::Setup(e.to_string()))?;
-    let job = create_kill_on_close_job()?;
+    let job = create_job(desktop.is_some())?;
 
     let std = StdHandles::take();
     let mut std_handles = std.handles;
@@ -450,7 +499,13 @@ pub(crate) unsafe fn run_in_container(
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com"));
     let program_w = to_wide(&program);
-    let env_block = environment_block(env);
+    // Windows starts nothing in a container without LOCALAPPDATA, and points
+    // it at the container's own folder whatever it says.
+    let mut env = env.to_vec();
+    if env_var(&env, "LOCALAPPDATA").is_none() {
+        env.push(("LOCALAPPDATA".into(), super::system_root().into()));
+    }
+    let env_block = environment_block(&env);
     let cwd_w = to_wide(cwd);
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
@@ -513,7 +568,45 @@ pub(crate) unsafe fn run_in_container(
 
 #[cfg(test)]
 mod tests {
-    use super::environment_block;
+    use super::*;
+
+    /// Runs on several threads each have them inheritable while they need
+    /// them, and leave them as they were.
+    #[test]
+    fn standard_handles_are_inheritable_only_while_a_run_starts() {
+        let out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        let get = || {
+            let mut flags = 0u32;
+            assert_ne!(unsafe { GetHandleInformation(out, &mut flags) }, 0);
+            flags & HANDLE_FLAG_INHERIT
+        };
+        let set = |flags| {
+            let _turn = StdHandles::turn();
+            let before = get();
+            assert_ne!(
+                unsafe { SetHandleInformation(out, HANDLE_FLAG_INHERIT, flags) },
+                0
+            );
+            before
+        };
+        let before = set(0);
+        let address = out as usize;
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(move || {
+                    for _ in 0..200 {
+                        let std = StdHandles::take();
+                        std::thread::yield_now();
+                        let mut flags = 0u32;
+                        unsafe { GetHandleInformation(address as HANDLE, &mut flags) };
+                        assert_ne!(flags & HANDLE_FLAG_INHERIT, 0);
+                        drop(std);
+                    }
+                });
+            }
+        });
+        assert_eq!(set(before), 0);
+    }
 
     #[test]
     fn environment_block_is_sorted_and_double_terminated() {

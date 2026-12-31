@@ -41,7 +41,9 @@ use windows_sys::Win32::Security::Authorization::EXPLICIT_ACCESS_W;
 use windows_sys::Win32::Security::Authorization::GRANT_ACCESS;
 use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
 use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
+use windows_sys::Win32::Security::Authorization::REVOKE_ACCESS;
 use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
+use windows_sys::Win32::Security::Authorization::SE_OBJECT_TYPE;
 use windows_sys::Win32::Security::Authorization::SET_ACCESS;
 use windows_sys::Win32::Security::Authorization::SetEntriesInAclW;
 use windows_sys::Win32::Security::Authorization::SetNamedSecurityInfoW;
@@ -614,33 +616,62 @@ pub unsafe fn ensure_allow_write_ace_on_file(path: &Path, sid: *mut c_void) -> R
 
 /// Grants read and write on the null device (`NUL`) to the given SID, so the
 /// command can redirect output to it. The device's security descriptor lives
-/// in memory, so the grant lasts until Windows restarts.
+/// in memory, so the grant lasts until Windows restarts. Only an administrator
+/// can change it: for anyone else this says whether it is there already.
 ///
 /// # Safety
 /// Caller must ensure `psid` is a valid SID pointer.
 pub unsafe fn allow_null_device(psid: *mut c_void) -> Result<()> {
-    let h = CreateFileW(
-        to_wide(r"\\.\NUL").as_ptr(),
-        READ_CONTROL | WRITE_DAC,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        std::ptr::null_mut(),
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        std::ptr::null_mut(),
-    );
-    if h.is_null() || h == INVALID_HANDLE_VALUE {
-        return Err(anyhow!(
-            "open NUL for an ACL update: error {}",
-            GetLastError()
-        ));
+    let open = |access| {
+        CreateFileW(
+            to_wide(r"\\.\NUL").as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    let mut h = open(READ_CONTROL | WRITE_DAC);
+    let may_change = h != INVALID_HANDLE_VALUE;
+    if !may_change {
+        h = open(READ_CONTROL);
     }
+    if h == INVALID_HANDLE_VALUE {
+        return Err(anyhow!("open NUL: error {}", GetLastError()));
+    }
+    let result = allow_on_handle(
+        h,
+        SE_KERNEL_OBJECT,
+        psid,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        may_change,
+    );
+    CloseHandle(h);
+    result.context("NUL")
+}
+
+/// Grants `mask` to the given SID on an object that has no path, or with 0
+/// takes its grants off.
+///
+/// # Safety
+/// Caller must ensure `h` is an open handle of `kind` with the rights to read
+/// and, when `may_change`, write its DACL, and `psid` a valid SID pointer.
+pub unsafe fn allow_on_handle(
+    h: HANDLE,
+    kind: SE_OBJECT_TYPE,
+    psid: *mut c_void,
+    mask: u32,
+    may_change: bool,
+) -> Result<()> {
     let mut p_sd: *mut c_void = std::ptr::null_mut();
     let mut p_dacl: *mut ACL = std::ptr::null_mut();
     let mut p_new_dacl: *mut ACL = std::ptr::null_mut();
     let result = (|| -> Result<()> {
         let code = GetSecurityInfo(
             h,
-            SE_KERNEL_OBJECT,
+            kind,
             DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -649,19 +680,21 @@ pub unsafe fn allow_null_device(psid: *mut c_void) -> Result<()> {
             &mut p_sd,
         );
         if code != ERROR_SUCCESS {
-            return Err(anyhow!("read the ACL of NUL: {code}"));
+            return Err(anyhow!("read its ACL: {code}"));
         }
-        if dacl_mask_allows(
-            p_dacl,
-            &[psid],
-            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
-            /*require_all_bits*/ true,
-        )? {
+        // No list at all lets everyone in.
+        if p_dacl.is_null() {
             return Ok(());
         }
+        if mask != 0 && dacl_mask_allows(p_dacl, &[psid], mask, /*require_all_bits*/ true)? {
+            return Ok(());
+        }
+        if !may_change {
+            return Err(anyhow!("opening it to the command takes an administrator"));
+        }
         let mut explicit: EXPLICIT_ACCESS_W = std::mem::zeroed();
-        explicit.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
-        explicit.grfAccessMode = SET_ACCESS;
+        explicit.grfAccessPermissions = mask;
+        explicit.grfAccessMode = if mask == 0 { REVOKE_ACCESS } else { SET_ACCESS };
         explicit.grfInheritance = 0;
         explicit.Trustee = TRUSTEE_W {
             pMultipleTrustee: std::ptr::null_mut(),
@@ -672,11 +705,11 @@ pub unsafe fn allow_null_device(psid: *mut c_void) -> Result<()> {
         };
         let code = SetEntriesInAclW(1, &explicit, p_dacl, &mut p_new_dacl);
         if code != ERROR_SUCCESS {
-            return Err(anyhow!("SetEntriesInAclW for NUL: {code}"));
+            return Err(anyhow!("SetEntriesInAclW: {code}"));
         }
         let code = SetSecurityInfo(
             h,
-            SE_KERNEL_OBJECT,
+            kind,
             DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -684,7 +717,7 @@ pub unsafe fn allow_null_device(psid: *mut c_void) -> Result<()> {
             std::ptr::null_mut(),
         );
         if code != ERROR_SUCCESS {
-            return Err(anyhow!("update the ACL of NUL: {code}"));
+            return Err(anyhow!("update its ACL: {code}"));
         }
         Ok(())
     })();
@@ -694,6 +727,5 @@ pub unsafe fn allow_null_device(psid: *mut c_void) -> Result<()> {
     if !p_sd.is_null() {
         LocalFree(p_sd as HLOCAL);
     }
-    CloseHandle(h);
     result
 }

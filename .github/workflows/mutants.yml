@@ -1,0 +1,53 @@
+name: Mutants
+
+# Breaks the code on purpose, one small change at a time, and lists the changes no test
+# notices. Hours of machine time, so it only runs when started by hand.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  mutants:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, part: 0/1, files: "src/{error,main,policy,sys/seatbelt}.rs" }
+          - { os: windows-latest, part: 0/12, files: "src/sys/windows/*.rs" }
+          - { os: windows-latest, part: 1/12, files: "src/sys/windows/*.rs" }
+          - { os: windows-latest, part: 2/12, files: "src/sys/windows/*.rs" }
+          - { os: windows-latest, part: 3/12, files: "src/sys/windows/*.rs" }
+          - { os: windows-latest, part: 4/12, files: "src/sys/windows/*.rs" }
+          - { os: windows-latest, part: 5/12, files: "src/sys/windows/*.rs" }
+          - { os: windows-latest, part: 6/12, files: "src/sys/windows/*.rs" }
+          - { os: windows-latest, part: 7/12, files: "src/sys/windows/*.rs" }
+          - { os: windows-latest, part: 8/12, files: "src/sys/windows/*.rs" }
+          - { os: windows-latest, part: 9/12, files: "src/sys/windows/*.rs" }
+          - { os: windows-latest, part: 10/12, files: "src/sys/windows/*.rs" }
+          - { os: windows-latest, part: 11/12, files: "src/sys/windows/*.rs" }
+          - { os: macos-latest, part: 0/4, files: "src/sys/macos.rs" }
+          - { os: macos-latest, part: 1/4, files: "src/sys/macos.rs" }
+          - { os: macos-latest, part: 2/4, files: "src/sys/macos.rs" }
+          - { os: macos-latest, part: 3/4, files: "src/sys/macos.rs" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install --locked cargo-mutants@27.1.0
+      # It exits with 2 or 3 for changes no test noticed and changes that hung the tests.
+      - run: |
+          cargo mutants --in-place --timeout 300 --shard ${{ matrix.part }} -f '${{ matrix.files }}'
+          $code = $LASTEXITCODE
+          foreach ($list in "missed", "timeout") { "== $list"; Get-Content "mutants.out/$list.txt" }
+          exit $(if ($code -gt 3) { $code } else { 0 })
+      # What a broken run left on the machine must not be what failed the later ones.
+      - run: cargo test

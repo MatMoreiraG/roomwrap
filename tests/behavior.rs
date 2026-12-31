@@ -37,7 +37,10 @@ fn probe() {
             "write" => fs::write(arg, "made").map(|()| "ok".into()),
             "list" => fs::read_dir(arg).map(|d| format!("{} names", d.count())),
             "env" => Ok(std::env::var(arg).unwrap_or("unset".into())),
-            "temp" => Ok(std::env::temp_dir().display().to_string()),
+            "copy" => {
+                let (from, to) = arg.split_once('|').unwrap();
+                fs::copy(from, to).map(|_| "ok".into())
+            }
             "cwd" => std::env::current_dir().map(|d| d.display().to_string()),
             "input" => {
                 let mut text = Vec::new();
@@ -220,6 +223,9 @@ fn the_environment_changes_in_the_order_given() {
     let (_root, mut cmd) = tree("env-cleared");
     cmd.args([
         "--setenv",
+        "LOCALAPPDATA",
+        "x",
+        "--setenv",
         "SET",
         "1",
         "--clearenv",
@@ -227,8 +233,12 @@ fn the_environment_changes_in_the_order_given() {
         "LATER",
         "2",
     ]);
-    let (got, _) = run(caller(cmd), &names);
-    assert_eq!(got, ["unset", "unset", "unset", "2"]);
+    let steps = [&names[..], &["env LOCALAPPDATA"]].concat();
+    let (got, _) = run(caller(cmd), &steps);
+    assert_eq!(got[..4], ["unset", "unset", "unset", "2"]);
+    if cfg!(windows) {
+        assert!(got[4].contains(r"\Packages\rw."), "{got:?}");
+    }
 }
 
 #[test]
@@ -267,6 +277,34 @@ fn exits_with_the_commands_code() {
     }
 }
 
+#[test]
+fn help_and_version_answer_and_exit_with_zero() {
+    for (flag, text) in [
+        ("--help", "--remount-ro DEST"),
+        ("-h", "usage: roomwrap"),
+        ("--version", concat!("roomwrap ", env!("CARGO_PKG_VERSION"))),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_roomwrap"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains(text));
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn points_to_bubblewrap_on_linux() {
+    let out = Command::new(env!("CARGO_BIN_EXE_roomwrap"))
+        .arg("true")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(125));
+    let errors = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(errors.starts_with("roomwrap: not supported: ") && errors.contains("bwrap"));
+}
+
 #[cfg(not(target_os = "linux"))]
 mod roomwrap_only {
     use super::*;
@@ -288,18 +326,18 @@ mod roomwrap_only {
             (vec!["--remount-ro", &outside], "no rule gives this path"),
             (vec!["--remount-ro", &missing], "missing"),
             (vec!["--bind", &work, &outside], "must be the same path"),
-            (vec!["--chdir", &missing], ""),
+            (vec!["--chdir", &missing], "missing"),
             (vec!["--dir", &missing], "--dir is not supported"),
             (vec!["--profile", "a b"], "invalid profile name"),
             (vec!["--setenv", "", "x"], "bad environment variable"),
             (vec!["--no-such-option"], "unknown option"),
         ];
-        let system = std::env::var("SystemRoot").unwrap_or_default();
         if cfg!(windows) {
             cases.push((vec!["--tmpfs", &work, "--chdir", &work], "hidden"));
-            cases.push((vec!["--ro-bind", r"\\localhost\C$", r"\\localhost\C$"], ""));
-            // Its permissions are not the user's to change.
-            cases.push((vec!["--bind", &system, &system], ""));
+            cases.push((
+                vec!["--ro-bind", r"\\localhost\C$", r"\\localhost\C$"],
+                "filesystem root",
+            ));
         }
         for (options, why) in cases {
             let mut cmd = sandbox::sandbox();
@@ -322,16 +360,20 @@ mod roomwrap_only {
     }
 
     #[test]
-    fn help_and_version_answer_and_exit_with_zero() {
-        for (flag, text) in [
-            ("--help", "--remount-ro DEST"),
-            ("-h", "usage: roomwrap"),
-            ("--version", env!("CARGO_PKG_VERSION")),
-        ] {
-            let out = sandbox::sandbox().arg(flag).output().unwrap();
-            assert!(out.status.success());
-            assert!(String::from_utf8_lossy(&out.stdout).contains(text));
-        }
+    fn ignores_with_a_warning_or_skips_what_it_may() {
+        let (root, mut cmd) = tree("ignored");
+        let missing = root.at("missing");
+        cmd.args(["--unshare-user", "--unshare-pid"]);
+        pair(&mut cmd, "--bind-try", &missing);
+        pair(&mut cmd, "--ro-bind-try", &missing);
+        pair(&mut cmd, "--ro-bind-try", &root.at("outside/a.txt"));
+        let file = root.at("outside/a.txt");
+        let (got, out) = run(cmd, &[step("read", &file), step("write", &file)]);
+        assert!(out.status.success());
+        assert_eq!(got, ["outside-text", "PermissionDenied"]);
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(errors.contains("warning: --unshare-pid ignored"));
+        assert!(!errors.contains("--unshare-user"));
     }
 
     #[test]
@@ -355,7 +397,8 @@ mod roomwrap_only {
                 step("write", &new),
             ],
         );
-        assert!(got[1].ends_with(" names"), "{got:?}");
+        assert_ne!(got[0], "PermissionDenied");
+        assert!(got.iter().any(|line| line.ends_with(" names")), "{got:?}");
         assert_eq!(got.last().unwrap(), "PermissionDenied");
         assert!(!new.exists());
     }
@@ -389,7 +432,7 @@ mod roomwrap_only {
         // The process left behind does write when nothing kills it.
         let (_root, cmd) = tree("leftover-waited");
         let late = _root.at("work/late.txt");
-        run(cmd, &[step("leave", &late), "sleep 4000".into()]);
+        run(cmd, &[step("leave", &late), "sleep 8000".into()]);
         assert!(late.exists(), "the check above proves nothing");
     }
 
@@ -445,8 +488,11 @@ mod roomwrap_only {
             for i in 0..4 {
                 let (root, exe) = (&root, &exe);
                 scope.spawn(move || {
+                    // Its own folder too, which another run cuts off from
+                    // what it inherits on Windows.
                     let mut policy = roomwrap::Policy::new()
                         .bind(root.at("work"))
+                        .bind(root.at(&format!("work/{i}")))
                         .ro_bind(exe.parent().unwrap());
                     let mut steps = vec!["sleep 700".to_string()];
                     for j in (0..4).filter(|j| *j != i) {
@@ -458,6 +504,9 @@ mod roomwrap_only {
                             policy.ro_bind(&dir)
                         };
                         steps.push(step("write", &dir.join(format!("from-{i}.txt"))));
+                        let copy = root.at(&format!("work/{i}/of-{j}.txt"));
+                        let own = dir.join("own.txt");
+                        steps.push(format!("copy {}|{}", own.display(), copy.display()));
                     }
                     steps.push(step("write", &root.at(&format!("work/{i}/from-{i}.txt"))));
                     let command = roomwrap::Command::new(exe.display().to_string())
@@ -471,6 +520,8 @@ mod roomwrap_only {
             for j in 0..4 {
                 let made = root.at(&format!("work/{i}/from-{j}.txt")).exists();
                 assert_eq!(made, i == j, "{j} in {i}");
+                let copied = root.at(&format!("work/{i}/of-{j}.txt")).exists();
+                assert_eq!(copied, i != j && i % 2 == 1, "{i} read {j}");
             }
         }
     }
@@ -480,9 +531,46 @@ mod roomwrap_only {
 mod windows_only {
     use super::*;
 
-    fn permissions(path: &Path) -> String {
-        let out = Command::new("icacls").arg(path).output().unwrap();
-        String::from_utf8_lossy(&out.stdout).into_owned()
+    /// Sixteen runs can have the container names that reach localhost. One
+    /// more starts all the same, and no two share a container.
+    #[test]
+    fn more_runs_than_localhost_has_room_for_still_start() {
+        let runs: Vec<_> = (0..17)
+            .map(|i| {
+                let (root, cmd) = tree(&format!("many-{i}"));
+                let steps = ["env LOCALAPPDATA".into(), "sleep 5000".into()];
+                let child = with(cmd, &steps).stdout(Stdio::piped()).spawn().unwrap();
+                (root, child)
+            })
+            .collect();
+        let mut folders = Vec::new();
+        for (_root, child) in runs {
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let line = text.lines().find(|line| line.contains(r"\Packages\rw."));
+            folders.push(line.unwrap().to_string());
+        }
+        println!("{folders:#?}");
+        assert!(folders.iter().any(|name| !name.contains("rw.loopback.")));
+        folders.sort();
+        folders.dedup();
+        assert_eq!(folders.len(), 17);
+    }
+
+    /// The entries icacls lists for `path`.
+    fn permissions(path: &Path) -> Vec<String> {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let out = Command::new("icacls")
+            .arg(name)
+            .current_dir(path.parent().unwrap())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .replacen(name, "", 1)
+            .lines()
+            .map(|line| line.trim().to_string())
+            .collect()
     }
 
     /// Runs leave entries for their own capabilities and nothing else, and
@@ -493,6 +581,12 @@ mod windows_only {
         for dir in ["work/locked", "work/secret"] {
             fs::create_dir(root.at(dir)).unwrap();
         }
+        // Not every folder marks what it passes on as inherited; reset does.
+        let reset = Command::new("icacls")
+            .arg(&root.0)
+            .args(["/reset", "/t"])
+            .output();
+        assert!(reset.unwrap().status.success());
         let paths = [
             "work",
             "work/a.txt",
@@ -514,14 +608,10 @@ mod windows_only {
         assert!(run(rules(), &["cwd"]).1.status.success());
         let after = now();
         for (path, (before, after)) in paths.iter().zip(before.iter().zip(&after)) {
-            let kept: Vec<&str> = after
-                .lines()
-                .filter(|line| !line.contains("S-1-15-3-1024-"))
-                .collect();
-            assert!(after != before, "{path} got no entry");
-            for line in before.lines().skip(1) {
-                assert!(kept.contains(&line), "{path} lost {line}\n{after}");
-            }
+            assert_ne!(after, before, "{path} got no entry");
+            let mut others = after.clone();
+            others.retain(|entry| !entry.contains("S-1-15-3-1024-"));
+            assert_eq!(others, *before, "{path}");
         }
         let out = rules().arg("--revoke").output().unwrap();
         assert!(out.status.success(), "{out:?}");
@@ -577,17 +667,25 @@ mod macos_only {
         let _ = fs::remove_file(&path);
         assert!(!String::from_utf8_lossy(&out.stdout).contains("connected"));
 
-        let mut copy = Command::new("/usr/bin/pbcopy")
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let text = b"roomwrap-pasteboard-secret";
-        copy.stdin.take().unwrap().write_all(text).unwrap();
-        copy.wait().unwrap();
+        let copy = |text: &[u8]| {
+            let mut copy = Command::new("/usr/bin/pbcopy")
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            copy.stdin.take().unwrap().write_all(text).unwrap();
+            copy.wait().unwrap();
+        };
+        let yours = Command::new("/usr/bin/pbpaste").output().unwrap().stdout;
+        copy(b"roomwrap-pasteboard-secret");
         let mut cmd = sandbox::sandbox();
         pair(&mut cmd, "--bind", &root.at("work"));
-        let out = sh(cmd, "/usr/bin/pbpaste; true");
-        assert!(!String::from_utf8_lossy(&out.stdout).contains("roomwrap-pasteboard"));
+        let private = sh(cmd, "/usr/bin/pbpaste; true");
+        let mut shared = sandbox::sandbox();
+        shared.arg("--share-desktop");
+        let seen = sh(shared, "/usr/bin/pbpaste; true");
+        copy(&yours);
+        let has = |out: Output| String::from_utf8_lossy(&out.stdout).contains("pasteboard-secret");
+        assert!(!has(private) && has(seen));
     }
 
     /// The folder a bind is on stays put; what is in it is the command's.

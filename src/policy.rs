@@ -31,7 +31,7 @@ pub enum Network {
 /// Which desktop the sandboxed command's windows go to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Desktop {
-    /// A window station and desktop of its own, made for the run: the
+    /// A desktop of its own, made for the run and off your screen: the
     /// command can't see or message your windows, read or set your
     /// clipboard, or show you a window. Like a bubblewrap sandbox without
     /// the X11 or Wayland socket bound.
@@ -653,8 +653,42 @@ mod tests {
     }
 
     #[test]
+    fn each_setting_leaves_the_others_as_they_were() {
+        let policy = Policy::new()
+            .profile("p")
+            .bind("a")
+            .network(Network::Deny)
+            .remount_ro("a")
+            .desktop(Desktop::Shared)
+            .new_session(true)
+            .hide("b");
+        let expected = Policy {
+            profile: "p".into(),
+            rules: vec![
+                Rule {
+                    path: "a".into(),
+                    access: Access::ReadWrite,
+                },
+                Rule {
+                    path: "b".into(),
+                    access: Access::Hidden,
+                },
+            ],
+            remounts: vec![(1, "a".into())],
+            network: Network::Deny,
+            desktop: Desktop::Shared,
+            new_session: true,
+        };
+        assert_eq!(policy, expected);
+        let command = Command::new("x").env("A", "1").env_remove("B");
+        assert!(command.unsets("B") && !command.unsets("A"));
+    }
+
+    #[test]
     fn profile_names_are_validated() {
         assert!(Policy::new().validate().is_ok());
+        let longest = Policy::new().profile("x".repeat(MAX_PROFILE_LEN));
+        assert!(longest.validate().is_ok());
         assert!(Policy::new().profile("roomia.agent-1").validate().is_ok());
         assert!(Policy::new().profile("").validate().is_err());
         assert!(Policy::new().profile("a b").validate().is_err());
