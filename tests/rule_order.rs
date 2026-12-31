@@ -12,12 +12,16 @@
 
 #[path = "common/mounts.rs"]
 mod mounts;
+#[path = "common/sandbox.rs"]
+mod sandbox;
 
 use mounts::Step;
+use sandbox::BWRAP;
+use sandbox::Root;
+use sandbox::at;
+use sandbox::sandbox;
 use std::fs;
 use std::path::Path;
-use std::path::PathBuf;
-use std::process::Command;
 
 const FOLDERS: [&str; 4] = ["w", "w/a", "w/a/b", "w/c"];
 
@@ -54,40 +58,11 @@ fn steps(options: &str) -> Vec<Step> {
     options.split(", ").map(step).collect()
 }
 
-fn sandbox() -> Command {
-    if cfg!(target_os = "linux") {
-        // Something to run, away from the folders, and nothing else.
-        let mut cmd = Command::new("bwrap");
-        for dir in ["/usr", "/bin", "/lib", "/lib64"] {
-            cmd.args(["--ro-bind-try", dir, dir]);
-        }
-        cmd
-    } else {
-        Command::new(env!("CARGO_BIN_EXE_roomwrap"))
-    }
-}
-
-/// A temp folder for this process, removed when dropped. Its path has no
-/// space, for cmd.exe.
-struct Root(PathBuf);
-
-impl Root {
-    fn new(name: &str) -> Self {
-        Self(std::env::temp_dir().join(format!("roomwrap-{name}-{}", std::process::id())))
-    }
-}
-
-impl Drop for Root {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 /// What a command run with `steps`, on the folders made under `root`, can do
 /// in each of them. `None` when bubblewrap would have to make a folder
 /// where it can't: in the tmpfs it puts up they are not there yet.
 fn access(root: &Path, steps: &[Step]) -> Option<String> {
-    let at = |folder: &str| folder.split('/').fold(root.to_path_buf(), |p, s| p.join(s));
+    let at = |folder: &str| at(root, folder);
     for (i, folder) in FOLDERS.iter().enumerate() {
         fs::create_dir_all(at(folder)).unwrap();
         fs::write(at(folder).join("read.txt"), format!("text-{i}")).unwrap();
@@ -131,7 +106,7 @@ fn access(root: &Path, steps: &[Step]) -> Option<String> {
     let out = cmd.output().expect("run the sandbox");
     let text = String::from_utf8_lossy(&out.stdout);
     let errors = String::from_utf8_lossy(&out.stderr);
-    if cfg!(target_os = "linux") && errors.starts_with("bwrap: Can't mkdir") {
+    if BWRAP && errors.starts_with("bwrap: Can't mkdir") {
         return None;
     }
     assert!(text.contains("ran"), "{steps:?} did not run: {errors}");
@@ -161,7 +136,7 @@ fn the_last_rule_over_a_path_wins_in_every_order() {
         let model = mounts::shown(&FOLDERS, &steps, &mut true).unwrap();
         assert_eq!(model.iter().collect::<String>(), *expected, "{options}");
         // A tree of its own for each row, so no grant is left from another.
-        let got = access(&root.0.join(i.to_string()), &steps).unwrap();
+        let got = access(&root.at(&i.to_string()), &steps).unwrap();
         if got != *expected {
             wrong.push(format!("{options}: {got}, not {expected}"));
         }
@@ -195,7 +170,7 @@ fn random_orders_give_what_the_mounts_would() {
         let Some(expected) = mounts::shown(&FOLDERS, &steps, &mut exact) else {
             continue;
         };
-        if cfg!(target_os = "linux") && !exact {
+        if BWRAP && !exact {
             continue;
         }
         for folder in FOLDERS {

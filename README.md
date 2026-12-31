@@ -126,6 +126,7 @@ These are refused, because ignoring them could let the command touch more than y
 | `--overlay-src`, `--overlay`, `--tmp-overlay`, `--ro-overlay` | No overlay mounts |
 | `--uid`, `--gid`, `--cap-add` | No user namespace, no privileges to add |
 | `--seccomp`, `--add-seccomp-fd` | No seccomp |
+| `--lock-file` | roomwrap takes no lock on files |
 | `--file`, `--bind-data`, `--ro-bind-data`, `--bind-fd`, `--ro-bind-fd`, `--args`, `--info-fd`, `--json-status-fd`, `--sync-fd`, `--block-fd`, `--userns-block-fd`, `--userns`, `--userns2`, `--pidns` | roomwrap does not take file descriptors |
 
 And these are roomwrap's own:
@@ -246,7 +247,9 @@ Apple has marked `sandbox-exec` as deprecated. It still works, but a future macO
 cargo test
 ```
 
-On Linux this runs only the unit tests. On Windows and macOS it also runs the end-to-end tests in [tests/windows_sandbox.rs](tests/windows_sandbox.rs) and [tests/macos_sandbox.rs](tests/macos_sandbox.rs), which start real commands and check what happened to the real files.
+On Linux this runs only the unit tests. On Windows and macOS it also runs the end-to-end tests in [tests](tests), which start real commands and check what happened to the real files.
+
+What roomwrap shares with bubblewrap is tested against bubblewrap itself. On Linux, with `bwrap` installed, `cargo test --test behavior --test rule_order -- --ignored --skip probe` runs the same tests under it.
 
 You can type-check both backends from Linux:
 
@@ -258,7 +261,7 @@ cargo clippy --all-targets --target aarch64-apple-darwin
 
 There is also a [live red team workflow](.github/workflows/live-red-team.yml) that puts a coding agent inside roomwrap and asks it to break out. It needs an Anthropic API key and skips without one. So far it has only skipped, so don't count it as evidence yet.
 
-If you find a way out of the sandbox, a failing test in one of those two files is the most useful report.
+If you find a way out of the sandbox, a failing test in [tests/windows_sandbox.rs](tests/windows_sandbox.rs) or [tests/macos_sandbox.rs](tests/macos_sandbox.rs) is the most useful report.
 
 ## License
 
