@@ -43,6 +43,7 @@
 //! under one [`Lock`], which holds across every Windows session and account
 //! and is let go when a run dies.
 
+use super::super::fault::step;
 use super::object;
 use super::object::Id;
 use super::winutil::to_wide;
@@ -128,9 +129,9 @@ pub struct Carve {
     holder: String,
 }
 
-struct Dacl {
+pub(super) struct Dacl {
     sd: *mut c_void,
-    acl: *mut ACL,
+    pub(super) acl: *mut ACL,
 }
 
 impl Drop for Dacl {
@@ -142,7 +143,8 @@ impl Drop for Dacl {
 }
 
 /// The DACL of an open object, and whether it is protected.
-unsafe fn read_dacl(file: &File) -> Result<(Dacl, bool)> {
+pub(super) unsafe fn read_dacl(file: &File) -> Result<(Dacl, bool)> {
+    step("read a DACL")?;
     let mut dacl = Dacl {
         sd: std::ptr::null_mut(),
         acl: std::ptr::null_mut(),
@@ -171,7 +173,7 @@ unsafe fn read_dacl(file: &File) -> Result<(Dacl, bool)> {
 }
 
 /// The ACEs of `acl`, as raw bytes.
-unsafe fn aces(acl: *mut ACL) -> Result<Vec<Vec<u8>>> {
+pub(super) unsafe fn aces(acl: *mut ACL) -> Result<Vec<Vec<u8>>> {
     if acl.is_null() {
         return Ok(Vec::new());
     }
@@ -284,6 +286,7 @@ unsafe fn build_acl(aces: &[Vec<u8>]) -> Result<Vec<u32>> {
 }
 
 unsafe fn write_dacl(file: &File, aces: &[Vec<u8>], info: u32) -> Result<()> {
+    step("write a DACL")?;
     let mut buffer = unsafe { build_acl(aces)? };
     let code = unsafe {
         SetSecurityInfo(
@@ -299,6 +302,7 @@ unsafe fn write_dacl(file: &File, aces: &[Vec<u8>], info: u32) -> Result<()> {
     if code != ERROR_SUCCESS {
         return Err(anyhow!("SetSecurityInfo failed: {code}"));
     }
+    step("be done writing a DACL")?;
     Ok(())
 }
 
@@ -475,7 +479,8 @@ impl State {
         let Some(number) = mark else {
             return Ok(None);
         };
-        match std::fs::read(state_file(dir, &number)) {
+        let read = step("read the state").and_then(|()| std::fs::read(state_file(dir, &number)));
+        match read {
             Ok(bytes) => Self::decode(&bytes).map(Some),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
@@ -485,9 +490,15 @@ impl State {
     /// Save it for the mark with `number`, all the way to the disk.
     fn write(&self, dir: &Path, number: &Number) -> Result<()> {
         use std::io::Write;
+        step("make the state's folder")?;
         std::fs::create_dir_all(dir)?;
+        step("create the state")?;
         let mut file = File::create(state_file(dir, number))?;
-        file.write_all(&self.encode())?;
+        let bytes = self.encode();
+        let (half, rest) = bytes.split_at(bytes.len() / 2);
+        file.write_all(half)?;
+        step("write the state")?;
+        file.write_all(rest)?;
         file.sync_all()?;
         Ok(())
     }
@@ -568,7 +579,7 @@ fn state_root() -> PathBuf {
 }
 
 /// The state of the cut on one object.
-fn state_dir(id: &Id) -> PathBuf {
+pub(super) fn state_dir(id: &Id) -> PathBuf {
     state_root().join(object::hex(id))
 }
 
@@ -584,6 +595,7 @@ fn state_file(dir: &Path, number: &Number) -> PathBuf {
 /// nothing says whether it still applies.
 fn held_by_older_version(path: &Path, id: &Id) -> Result<bool> {
     const MAGIC_2: &[u8] = b"roomwrap-carve-2\n";
+    step("look for an older version's holds")?;
     for entry in std::fs::read_dir(state_root())? {
         let entry = entry?;
         if entry.file_name().len() != 24 || !entry.file_type()?.is_dir() {
@@ -703,7 +715,7 @@ fn holder_alive(name: &str) -> bool {
 /// removed. An error reading the folder is returned, never taken for an
 /// empty one.
 fn live_holders(dir: &Path) -> Result<Vec<String>> {
-    let entries = match std::fs::read_dir(dir) {
+    let entries = match step("list the holders").and_then(|()| std::fs::read_dir(dir)) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
@@ -738,6 +750,7 @@ pub struct Lock {
 
 impl Lock {
     pub fn take() -> Result<Self> {
+        step("lock")?;
         let root = state_root();
         std::fs::create_dir_all(&root)?;
         let file = std::fs::OpenOptions::new()
@@ -759,6 +772,7 @@ struct Shared(HANDLE);
 
 impl Shared {
     fn take() -> Result<Self> {
+        step("lock it")?;
         // SYNCHRONIZE and MUTEX_MODIFY_STATE, for any account of the machine.
         const USE: u32 = 0x10_0001;
         let error = || std::io::Error::last_os_error();
@@ -817,6 +831,7 @@ impl Drop for Shared {
 /// Open the object at `path` to change its DACL, if it is still the one with
 /// `id`.
 fn open_same(path: &Path, id: &Id) -> Result<Option<File>> {
+    step("open the path")?;
     let file = match object::open(path, READ_CONTROL | WRITE_DAC, true) {
         Ok(file) => file,
         Err(e)
@@ -874,6 +889,7 @@ fn explicit(all: &[Vec<u8>]) -> Vec<Vec<u8>> {
 /// The explicit ACEs that stand for what the open object would inherit if it
 /// were not protected.
 fn inheritable(path: &Path, file: &File) -> Result<Vec<Vec<u8>>> {
+    step("work out what it inherits")?;
     let parent = path.parent().context("it has no parent")?;
     let (above, _) = unsafe { read_dacl(&object::open(parent, READ_CONTROL, true)?)? };
     // Its owner and group stand in for CREATOR OWNER and CREATOR GROUP.
@@ -973,7 +989,7 @@ fn undo(path: &Path, file: &File, dir: &Path) -> Result<bool> {
     // to anyone, so that is no error.
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         if entry.file_name().to_string_lossy().starts_with("state-") {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = step("remove the state").and_then(|()| std::fs::remove_file(entry.path()));
         }
     }
     let _ = std::fs::remove_dir(dir);
@@ -1145,10 +1161,12 @@ pub unsafe fn carve(path: &Path, id: &Id, sids: &[*mut c_void]) -> Result<Carve>
         return Err(e);
     }
     if let Some(old) = now.mark.filter(|old| *old != number) {
-        let _ = std::fs::remove_file(state_file(&dir, &old));
+        let _ = step("remove the state before")
+            .and_then(|()| std::fs::remove_file(state_file(&dir, &old)));
     }
     let holder = holder_name();
-    if let Err(e) = std::fs::write(dir.join(&holder), b"") {
+    let hold = step("write the hold").and_then(|()| std::fs::write(dir.join(&holder), b""));
+    if let Err(e) = hold {
         // Without its file the hold would not count: let go at once.
         if live_holders(&dir)?.is_empty() {
             undo(path, &file, &dir)?;
@@ -1173,7 +1191,8 @@ impl Carve {
     /// stays, but this run no longer holds it.
     pub fn restore(&self, lock: &Result<Lock>) -> Result<()> {
         const STAYS: &str = "it stays cut off until the next run that cuts it";
-        match std::fs::remove_file(self.dir.join(&self.holder)) {
+        let holder = self.dir.join(&self.holder);
+        match step("remove the hold").and_then(|()| std::fs::remove_file(holder)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).context(STAYS),
             _ => {}
         }

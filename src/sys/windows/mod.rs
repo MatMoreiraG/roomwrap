@@ -31,6 +31,8 @@ mod acl;
 mod appcontainer;
 mod carve;
 mod desktop;
+#[cfg(test)]
+mod failing;
 mod loopback;
 mod object;
 mod proc_thread_attr;
@@ -41,6 +43,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::path::PathBuf;
 
+use super::fault;
 use crate::Access;
 use crate::Command;
 use crate::Desktop;
@@ -302,6 +305,7 @@ fn prepare(
             continue;
         }
         let sid = capability(profile, CapKind::of(*access), path, pins.id(path))?;
+        fault::step("grant").map_err(|e| setup_error("grant", path, e.into()))?;
         let is_dir = path.is_dir();
         let psid = sid.as_ptr();
         unsafe {

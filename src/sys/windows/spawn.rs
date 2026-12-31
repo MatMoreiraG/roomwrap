@@ -50,6 +50,7 @@ use windows_sys::Win32::System::Threading::STARTUPINFOEXW;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 use windows_sys::core::BOOL;
 
+use super::super::fault::step;
 use super::proc_thread_attr::ProcThreadAttributeList;
 use super::winutil::argv_to_command_line;
 use super::winutil::format_last_error;
@@ -379,6 +380,7 @@ pub(crate) unsafe fn run_in_container(
     desktop: Option<*mut u16>,
     new_session: bool,
 ) -> Result<u32, Error> {
+    step("make the job").map_err(|e| Error::Setup(e.to_string()))?;
     let job = create_kill_on_close_job()?;
 
     let std = StdHandles::take();
@@ -435,6 +437,7 @@ pub(crate) unsafe fn run_in_container(
         si.StartupInfo.lpDesktop = desktop;
     }
 
+    step("start the command").map_err(|e| Error::Spawn(e.to_string()))?;
     let program = resolve_program(&argv[0], cwd, env).map_err(Error::Spawn)?;
     let mut argv = argv.to_vec();
     argv[0] = program.to_string_lossy().into_owned();

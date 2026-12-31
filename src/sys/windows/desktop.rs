@@ -37,6 +37,7 @@ use windows_sys::Win32::System::StationsAndDesktops::SetProcessWindowStation;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::Threading::OpenProcessToken;
 
+use super::super::fault::step;
 use super::winutil::format_last_error;
 use super::winutil::to_wide;
 use crate::Error;
@@ -146,6 +147,7 @@ impl PrivateDesktop {
     /// Make a window station and desktop that only the user, SYSTEM and
     /// `container` can use.
     pub(crate) fn create(run_id: &str, container: *mut c_void) -> Result<Self, Error> {
+        step("make the desktop").map_err(|e| Error::Setup(e.to_string()))?;
         let descriptor = Descriptor::new(container)?;
         let attributes = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,

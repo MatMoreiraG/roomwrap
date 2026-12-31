@@ -617,7 +617,7 @@ mod tests {
         let help = String::from_utf8_lossy(&help.stdout).into_owned();
         let mut seen = 0;
         for line in help.lines() {
-            let mut words = line.trim_start().split_whitespace();
+            let mut words = line.split_whitespace();
             let Some(flag) = words.next().filter(|word| word.starts_with("--")) else {
                 continue;
             };
