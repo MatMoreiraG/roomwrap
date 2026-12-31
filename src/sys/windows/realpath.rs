@@ -52,15 +52,19 @@ fn system_dir(buffer: &[u16], returned: usize) -> Option<PathBuf> {
 /// every start of Windows. When a step of opening it fails, the others are
 /// undone. Needs an administrator.
 pub(crate) fn set(allow: bool) -> Result<(), Error> {
-    // From Windows, not the environment, which is the user's.
+    run_script(&windows_system_dir()?, allow)
+}
+
+/// From Windows, not the environment, which is the user's.
+fn windows_system_dir() -> Result<PathBuf, Error> {
     let mut buffer = [0u16; 260];
     let returned = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
-    let system = system_dir(&buffer, returned as usize)
-        .ok_or_else(|| Error::Setup("Windows did not give its system folder".to_string()))?;
-    run_script(&system, allow)
+    system_dir(&buffer, returned as usize)
+        .ok_or_else(|| Error::Setup("Windows did not give its system folder".to_string()))
 }
 
 /// Run the script with the PowerShell in `system`, Windows' system folder.
+/// Never one an ordinary user can write to.
 ///
 /// It runs elevated, so it gets neither the environment nor the current
 /// folder, which are the user's. .NET would also load a profiler that the
@@ -104,10 +108,32 @@ mod tests {
         assert_ne!(unsafe { EqualSid(named.as_ptr(), given.as_ptr()) }, 0);
     }
 
+    /// Below a file of Windows', where nobody can put one.
     #[test]
     fn a_powershell_that_is_not_there_is_an_error() {
-        let error = run_script(&std::env::temp_dir(), true).unwrap_err();
+        let file = windows_system_dir().unwrap().join("kernel32.dll");
+        assert!(file.is_file());
+        let error = run_script(&file, true).unwrap_err();
         assert!(error.to_string().contains("start Windows PowerShell"));
+    }
+
+    /// The tests can run as an administrator, and other programs can write to
+    /// their TEMP.
+    #[test]
+    fn the_test_above_runs_nothing_from_temp() {
+        let temp = std::env::temp_dir().join(format!("roomwrap-planted-{}", std::process::id()));
+        let folder = temp.join(r"WindowsPowerShell\v1.0");
+        std::fs::create_dir_all(&folder).unwrap();
+        let harmless = windows_system_dir().unwrap().join("whoami.exe");
+        std::fs::copy(harmless, folder.join("powershell.exe")).unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .arg("a_powershell_that_is_not_there_is_an_error")
+            .envs([("TEMP", &temp), ("TMP", &temp)])
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&temp).unwrap();
+        let told = String::from_utf8_lossy(&out.stdout);
+        assert!(told.contains("1 passed"), "{told}");
     }
 
     #[test]

@@ -510,11 +510,12 @@ fn a_permission_that_cannot_be_given_leaves_no_task() {
     assert!(!device_acl().contains(ENTRY));
 }
 
-/// Runs `script` as SYSTEM.
+/// Runs `script` as SYSTEM, from the lock's folder, which only administrators
+/// can write to. The setup must have run before, since it makes the folder.
 fn as_system(script: &str) {
     const HELPER: &str = "roomwrap test helper";
-    let work = Work::new("system");
-    let (file, done) = (work.0.join("run.ps1"), work.0.join("done"));
+    let folder = Path::new(LOCK_DIR);
+    let (file, done) = (folder.join("run.ps1"), folder.join("done"));
     let script = format!(
         "$ErrorActionPreference = 'Stop'; $result = 'done'; try {{ \
          $service = New-Object -ComObject Schedule.Service; $service.Connect(); \
@@ -524,7 +525,7 @@ fn as_system(script: &str) {
     );
     fs::write(&file, &script).unwrap();
     let run = format!(
-        "powershell.exe -NoProfile -ExecutionPolicy Bypass -File {}",
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File {}",
         file.display()
     );
     let schtasks = |args: &[&str]| {
@@ -537,7 +538,9 @@ fn as_system(script: &str) {
     schtasks(&["/run", "/tn", HELPER]);
     wait("the helper did not end", || done.exists());
     schtasks(&["/delete", "/f", "/tn", HELPER]);
-    assert_eq!(fs::read_to_string(&done).unwrap(), "done", "{script}");
+    let result = fs::read_to_string(&done).unwrap();
+    fs::remove_file(&done).unwrap();
+    assert_eq!(result, "done", "{script}");
 }
 
 /// Anyone who can make a task under this name can close it to administrators.
