@@ -613,7 +613,10 @@ mod windows_only {
             others.retain(|entry| !entry.contains("S-1-15-3-1024-"));
             assert_eq!(others, *before, "{path}");
         }
-        let out = rules().arg("--revoke").output().unwrap();
+        // A path that is gone by then is passed over.
+        let mut revoke = rules();
+        pair(&mut revoke, "--bind", &root.at("work/gone"));
+        let out = revoke.arg("--revoke").output().unwrap();
         assert!(out.status.success(), "{out:?}");
         assert_eq!(now(), before);
     }
@@ -644,10 +647,79 @@ mod macos_only {
     fn a_hidden_file_with_another_name_is_warned_about() {
         let (root, mut cmd) = tree("linked");
         fs::create_dir(root.at("work/secret")).unwrap();
-        fs::hard_link(root.at("work/a.txt"), root.at("work/secret/b.txt")).unwrap();
+        fs::write(root.at("work/secret/c.txt"), "c").unwrap();
         cmd.arg("--tmpfs").arg(root.at("work/secret"));
-        let out = sh(cmd, "true");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("hard link"));
+        let warned = |out: Output| String::from_utf8_lossy(&out.stderr).contains("hard link");
+        assert!(!warned(sh(cmd, "true")));
+        fs::hard_link(root.at("work/a.txt"), root.at("work/secret/b.txt")).unwrap();
+        let mut cmd = sandbox::sandbox();
+        cmd.arg("--tmpfs").arg(root.at("work/secret"));
+        assert!(warned(sh(cmd, "true")));
+    }
+
+    #[test]
+    fn the_temp_variables_point_at_the_runs_folder_unless_changed() {
+        let temp = |options: &[&str]| {
+            let (_root, mut cmd) = tree("temp-variables");
+            cmd.args(options);
+            run(cmd, &["env TMPDIR"]).0.remove(0)
+        };
+        assert!(temp(&[]).contains("/roomwrap."));
+        assert!(temp(&["--clearenv"]).contains("/roomwrap."));
+        assert_eq!(temp(&["--unsetenv", "TMPDIR"]), "unset");
+        assert_eq!(temp(&["--setenv", "TMPDIR", "/elsewhere"]), "/elsewhere");
+    }
+
+    #[test]
+    fn a_program_is_the_first_on_the_path_that_can_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, mut cmd) = tree("path");
+        for dir in ["text", "folder/tool", "script"] {
+            fs::create_dir_all(root.at("work").join(dir)).unwrap();
+        }
+        for dir in ["text", "script"] {
+            fs::write(
+                root.at("work").join(dir).join("tool"),
+                "#!/bin/sh\necho ran",
+            )
+            .unwrap();
+        }
+        let script = root.at("work/script/tool");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = ["text", "folder", "script"].map(|dir| root.at("work").join(dir));
+        let path = std::env::join_paths(path).unwrap();
+        cmd.args(["--setenv", "PATH"])
+            .arg(path)
+            .args(["--", "tool"]);
+        assert_eq!(cmd.output().unwrap().stdout, b"ran\n");
+        let (root, mut cmd) = tree("path-given");
+        cmd.arg("--").arg(root.at("work/a.txt"));
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(125));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("not runnable"));
+    }
+
+    #[test]
+    #[ignore = "ignores SIGCHLD for the whole process"]
+    fn run_with_sigchld_ignored() {
+        // SAFETY: the signal has no handler to replace.
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+        let command = roomwrap::Command::new("/bin/echo").arg("ran");
+        println!("{:?}", roomwrap::run(&roomwrap::Policy::new(), &command));
+    }
+
+    /// The kernel then gives the command's id away before roomwrap is done
+    /// with it.
+    #[test]
+    fn refuses_to_run_in_a_process_that_ignores_sigchld() {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["macos_only::run_with_sigchld_ignored", "--exact"])
+            .args(["--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("SIGCHLD is ignored"), "{text}");
+        assert!(!text.contains("\nran"));
     }
 
     #[test]

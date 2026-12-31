@@ -558,6 +558,43 @@ mod tests {
     }
 
     #[test]
+    fn a_path_not_there_yet_is_spelled_as_its_parent_is_on_disk() {
+        let temp = dunce::canonicalize(std::env::temp_dir()).unwrap();
+        let shouted = PathBuf::from(temp.to_string_lossy().to_uppercase());
+        assert_eq!(
+            on_disk(&shouted.join("roomwrap-No")),
+            temp.join("roomwrap-No")
+        );
+    }
+
+    #[test]
+    fn roomwraps_state_is_hidden_under_any_rule_that_reaches_it() {
+        let state = state_dir();
+        std::fs::create_dir_all(&state).unwrap();
+        let state = dunce::canonicalize(state).unwrap();
+        let above = state.parent().unwrap();
+        let rules = |policy: Policy| resolve_rules(&policy).unwrap().0;
+        for policy in [Policy::new().bind(above), Policy::new().ro_bind(above)] {
+            assert_eq!(access_at(&rules(policy), &state), Some(Access::Hidden));
+        }
+        let elsewhere = rules(Policy::new().ro_bind(std::env::temp_dir()));
+        assert_eq!(access_at(&elsewhere, &state), None);
+        // Hidden already, so it takes no rule of its own.
+        assert_eq!(rules(Policy::new().hide(above)).len(), 1);
+    }
+
+    #[test]
+    fn network_paths_and_roomwraps_state_take_no_rule() {
+        let refused = |path: &str| refuse_unreachable(Path::new("x"), Path::new(path)).is_err();
+        assert!(refused(r"\\server\share\folder"));
+        assert!(refused(r"\\?\UNC\server\share"));
+        assert!(refused(r"\\?\unc\server\share"));
+        assert!(!refused(r"\\?\C:\folder"));
+        assert!(!refused(r"C:\folder"));
+        assert!(refused(&state_dir().join("carves").to_string_lossy()));
+    }
+
+    #[test]
     fn deepest_rule_wins() {
         let rules = vec![
             (PathBuf::from(r"C:\repo"), Access::ReadWrite),

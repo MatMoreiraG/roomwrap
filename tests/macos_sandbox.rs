@@ -762,6 +762,68 @@ fn a_command_cannot_read_or_write_another_terminal() {
     );
 }
 
+/// What is typed and printed in a terminal gets through, with a session of
+/// the command's own too. The command reads only the terminal its input is
+/// on, here not the one its output is on.
+#[test]
+fn a_terminals_input_and_output_pass_through() {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+    let script = "read -r x; read -r y <&1; [ -t 0 ] && t=shared; \
+                  echo \"[$x/$y/$t]\"; echo '[error]' >&2";
+    for (options, expected) in [
+        (&[][..], "[typed-here//shared]"),
+        (&["--new-session"], "[typed-here//]"),
+    ] {
+        let fx = Fixture::new("terminal");
+        let (input, input_slave, _) = rt2_openpty();
+        let (output, output_slave, _) = rt2_openpty();
+        // SAFETY: writing our buffers to our masters.
+        unsafe {
+            libc::write(input, b"typed-here\n".as_ptr().cast(), 11);
+            libc::write(output, b"typed-there\n".as_ptr().cast(), 12);
+        }
+        let as_stdio = |fd: i32| {
+            // SAFETY: a fresh duplicate of our slave, owned by the File.
+            std::process::Stdio::from(unsafe { std::fs::File::from_raw_fd(libc::dup(fd)) })
+        };
+        let mut rw = in_work(&fx, &[]);
+        rw.args(options)
+            .args(["--", "/bin/sh", "-c", script])
+            .stdin(as_stdio(input_slave))
+            .stdout(as_stdio(output_slave))
+            .stderr(as_stdio(input_slave));
+        // SAFETY: setsid and an ioctl (TIOCSCTTY) between fork and exec: the
+        // input becomes roomwrap's controlling terminal.
+        unsafe {
+            rw.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, 0x2000_7461 as libc::c_ulong, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = rw.spawn().expect("run roomwrap");
+        let (mut errors, mut shown) = (String::new(), String::new());
+        for _ in 0..200 {
+            let done = child.try_wait().unwrap().is_some();
+            errors += &rt2_drain(input);
+            shown += &rt2_drain(output);
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let ended = child.try_wait().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        rt2_close(&[input, input_slave, output, output_slave]);
+        println!("{options:?} {ended:?}\n{errors}\n{shown}");
+        assert!(ended.is_some_and(|status| status.success()));
+        assert!(shown.contains(expected) && errors.contains("[error]"));
+    }
+}
+
 /// ATTACK: TIOCSTI. With roomwrap in a terminal, the command shares it and
 /// may push characters into its input queue; after the run, the user's shell
 /// reads and runs them outside the sandbox. bwrap's `--new-session` exists to

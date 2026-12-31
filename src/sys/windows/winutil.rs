@@ -219,5 +219,51 @@ mod tests {
             r#"pwsh.exe -Command "Write-Output \"hi there\"""#
         );
         assert_eq!(line(&["cmd.exe", "/s", "/c", "x"]), "cmd.exe /s /c x");
+        assert_eq!(line(&["cmd.exe", "/c"]), "cmd.exe /c");
+        assert_eq!(line(&["other.exe", "/c", "a b"]), r#"other.exe /c "a b""#);
+    }
+
+    /// What a program gets back from its command line is what it was given.
+    #[test]
+    fn windows_takes_a_command_line_apart_as_it_was() {
+        use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+        let mut random = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |below: usize| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random as usize % below
+        };
+        for _ in 0..5000 {
+            let mut argv = vec!["program.exe".to_string()];
+            for _ in 0..next(4) {
+                let chars = ['\\', '\\', '"', ' ', '\t', 'a', 'é'];
+                argv.push((0..next(7)).map(|_| chars[next(chars.len())]).collect());
+            }
+            let line = argv_to_command_line(&argv).unwrap();
+            let mut count = 0;
+            let got: Vec<String> = unsafe {
+                let args = CommandLineToArgvW(super::to_wide(&line).as_ptr(), &mut count);
+                let got = std::slice::from_raw_parts(args, count as usize)
+                    .iter()
+                    .map(|arg| {
+                        let len = (0..).take_while(|&i| *arg.add(i) != 0).count();
+                        String::from_utf16_lossy(std::slice::from_raw_parts(*arg, len))
+                    })
+                    .collect();
+                super::LocalFree(args as super::HLOCAL);
+                got
+            };
+            assert_eq!(got, argv, "{line}");
+        }
+    }
+
+    #[test]
+    fn an_error_says_what_windows_calls_it() {
+        // Access denied, in whatever language Windows has.
+        let text = super::format_last_error(5);
+        let known = std::io::Error::from_raw_os_error(5).to_string();
+        assert!(!text.is_empty() && known.starts_with(&text), "{text}");
+        assert_eq!(super::format_last_error(-1), "Win32 error -1");
     }
 }

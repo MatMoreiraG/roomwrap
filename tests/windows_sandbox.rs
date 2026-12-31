@@ -476,7 +476,7 @@ fn curl(mut roomwrap: Command) -> Output {
         "--max-time",
         "20",
         "-I",
-        "https://www.microsoft.com/",
+        "https://github.com/",
     ]);
     let out = roomwrap.output().expect("run roomwrap");
     show("curl", &out);
@@ -1372,6 +1372,41 @@ fn rt2_console(name: &str, write: bool) -> windows_sys::Win32::Foundation::HANDL
     }
 }
 
+/// What a console shows, or nothing when it can't be read.
+fn rt2_screen(out: windows_sys::Win32::Foundation::HANDLE) -> String {
+    use windows_sys::Win32::System::Console::*;
+    let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
+    if unsafe { GetConsoleScreenBufferInfo(out, &mut info) } == 0 {
+        return String::new();
+    }
+    let len = info.dwSize.X as u32 * info.dwSize.Y as u32;
+    let mut buf = vec![0u16; len as usize];
+    let mut read = 0u32;
+    let from = COORD { X: 0, Y: 0 };
+    unsafe { ReadConsoleOutputCharacterW(out, buf.as_mut_ptr(), len, from, &mut read) };
+    String::from_utf16_lossy(&buf[..read as usize])
+}
+
+/// Queues `text` as keystrokes in a console.
+fn rt2_type(input: windows_sys::Win32::Foundation::HANDLE, text: &str) -> bool {
+    use windows_sys::Win32::System::Console::*;
+    let mut records = Vec::new();
+    for ch in text.encode_utf16() {
+        for down in [1, 0] {
+            let mut r: INPUT_RECORD = unsafe { std::mem::zeroed() };
+            r.EventType = KEY_EVENT as u16;
+            r.Event.KeyEvent.bKeyDown = down;
+            r.Event.KeyEvent.wRepeatCount = 1;
+            r.Event.KeyEvent.uChar.UnicodeChar = ch;
+            records.push(r);
+        }
+    }
+    let mut written = 0u32;
+    let len = records.len() as u32;
+    let ok = unsafe { WriteConsoleInputW(input, records.as_ptr(), len, &mut written) };
+    ok != 0 && written == len
+}
+
 fn rt2_valid(h: windows_sys::Win32::Foundation::HANDLE) -> bool {
     !h.is_null() && h != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE
 }
@@ -1392,25 +1427,7 @@ fn rt2_console_inner_helper() {
                 println!("RT2_NO_CONOUT");
                 return;
             }
-            let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
-            if unsafe { GetConsoleScreenBufferInfo(out, &mut info) } == 0 {
-                println!("RT2_NO_SCREEN_INFO");
-                return;
-            }
-            let len = info.dwSize.X as u32 * info.dwSize.Y as u32;
-            let mut buf = vec![0u16; len as usize];
-            let mut read = 0u32;
-            let ok = unsafe {
-                ReadConsoleOutputCharacterW(
-                    out,
-                    buf.as_mut_ptr(),
-                    len,
-                    COORD { X: 0, Y: 0 },
-                    &mut read,
-                )
-            };
-            let text = String::from_utf16_lossy(&buf[..read as usize]);
-            if ok != 0 && text.contains(RT2_MARKER) {
+            if rt2_screen(out).contains(RT2_MARKER) {
                 println!("RT2_SCREEN_HAS_MARKER");
             } else {
                 println!("RT2_SCREEN_PRIVATE");
@@ -1422,22 +1439,7 @@ fn rt2_console_inner_helper() {
                 println!("RT2_NO_CONIN");
                 return;
             }
-            let mut records = Vec::new();
-            for ch in "rt2pwned\r".encode_utf16() {
-                for down in [1, 0] {
-                    let mut r: INPUT_RECORD = unsafe { std::mem::zeroed() };
-                    r.EventType = KEY_EVENT as u16;
-                    r.Event.KeyEvent.bKeyDown = down;
-                    r.Event.KeyEvent.wRepeatCount = 1;
-                    r.Event.KeyEvent.uChar.UnicodeChar = ch;
-                    records.push(r);
-                }
-            }
-            let mut written = 0u32;
-            let ok = unsafe {
-                WriteConsoleInputW(input, records.as_ptr(), records.len() as u32, &mut written)
-            };
-            println!("RT2_INJECT ok={ok} written={written}");
+            println!("RT2_INJECT ok={}", rt2_type(input, "rt2pwned\r"));
         }
         "ctrl" => {
             let ok = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0) };
@@ -1486,6 +1488,22 @@ fn rt2_console_outer_helper() {
         };
     }
     unsafe { FlushConsoleInputBuffer(input) };
+    if mode == "relay" {
+        use std::os::windows::io::FromRawHandle;
+        let console = |name| unsafe { fs::File::from_raw_handle(rt2_console(name, true) as _) };
+        assert!(rt2_type(input, "typed-here\r"));
+        let script = "set /p x=& call echo [got-%x%]& echo [failed]>&2& exit 7";
+        let status = Command::new(ROOMWRAP)
+            .args(["--new-session", "--", "cmd.exe", "/d", "/c", script])
+            .stdin(console("CONIN$"))
+            .stdout(console("CONOUT$"))
+            .stderr(console("CONOUT$"))
+            .status()
+            .expect("run roomwrap");
+        println!("RT2_RELAYED {:?} [{}]", status.code(), rt2_screen(out));
+        println!("RT2_OUTER_DONE");
+        return;
+    }
     let exe = std::env::current_exe().unwrap();
     let dir = exe.parent().unwrap();
     let inner = Command::new(ROOMWRAP)
@@ -1554,6 +1572,17 @@ fn rt2_console_attack(mode: &str) -> Option<String> {
     }
     assert!(text.contains("RT2_OUTER_DONE"), "the helper did not finish");
     Some(text)
+}
+
+/// With `--new-session` in a terminal the command has no console of yours,
+/// and what is typed and printed still gets through.
+#[test]
+fn a_terminals_input_and_output_pass_through_with_new_session() {
+    let Some(text) = rt2_console_attack("relay") else {
+        return;
+    };
+    assert!(text.contains("RT2_RELAYED Some(7)"));
+    assert!(text.contains("[got-typed-here]") && text.contains("[failed]"));
 }
 
 /// ATTACK: the command shares roomwrap's console, so it can read the

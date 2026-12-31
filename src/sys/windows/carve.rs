@@ -1268,6 +1268,65 @@ mod tests {
         let mut short = package_ace(0, 3, 0);
         short.truncate(14);
         assert!(sid_of(&short).is_none());
+        let long = [&[1, 3], &USERS[2..]].concat();
+        assert!(sid_of(&entry(0, &long, READ, 0)).is_none());
+        assert_eq!(app_package_kind(EVERY_APP), Some(2));
+        assert_eq!(app_package_kind(&EVERY_APP[..8]), None);
+        assert_eq!(app_package_kind(&[&[1, 0], &EVERY_APP[2..]].concat()), None);
+        assert_eq!(app_package_kind(USERS), None);
+    }
+
+    #[test]
+    fn an_ace_is_valid_when_its_size_and_sid_hold_together() {
+        let nobody = [1, 0, 0, 0, 0, 0, 0, 0];
+        for kind in [0, 1] {
+            assert!(valid_ace(&entry(kind, USERS, READ, 0)));
+            assert!(valid_ace(&entry(kind, &nobody, READ, 0)));
+            // A SID longer than what is there, one of a kind there isn't,
+            // and none at all.
+            assert!(!valid_ace(&entry(
+                kind,
+                &[&[1, 3], &USERS[2..]].concat(),
+                READ,
+                0
+            )));
+            assert!(!valid_ace(&entry(
+                kind,
+                &[&[2], &USERS[1..]].concat(),
+                READ,
+                0
+            )));
+            assert!(!valid_ace(&entry(kind, &[], READ, 0)));
+        }
+        // Of the other kinds only the size is looked at.
+        assert!(valid_ace(&[17, 0, 4, 0]));
+        assert!(valid_ace(&entry(17, &[9; 8], READ, 0)));
+        assert!(!valid_ace(&[17, 0, 5, 0]));
+        assert!(!valid_ace(&[17, 0, 3]));
+        assert!(!valid_ace(&[]));
+    }
+
+    /// What was taken out goes back where it was, and never ahead of a deny.
+    #[test]
+    fn what_a_cut_took_out_goes_back_in_its_place() {
+        let [a, b, c, d] = [EVERYONE, USERS, GUESTS, EVERY_APP].map(|sid| entry(0, sid, READ, 0));
+        let state = |saved: &[&Vec<u8>], written: &[&Vec<u8>]| State {
+            id: [7; 24],
+            protected: true,
+            saved: saved.iter().copied().cloned().collect(),
+            copies: Vec::new(),
+            written: written.iter().copied().cloned().collect(),
+        };
+        let now = [a.clone(), c.clone(), d.clone()];
+        let (aces, _) = state(&[&a, &b, &c], &[&a, &c]).undone(&now, true);
+        assert_eq!(aces, [a.clone(), b.clone(), c.clone(), d.clone()]);
+        // Two of them in a row, too.
+        let now = [a.clone(), d.clone()];
+        let (aces, _) = state(&[&a, &b, &c], &[&a]).undone(&now, true);
+        assert_eq!(aces, [a.clone(), b, c, d]);
+        let deny = entry(1, GUESTS, READ, 0);
+        let (aces, _) = state(&[&a], &[]).undone(std::slice::from_ref(&deny), true);
+        assert_eq!(aces, [deny, a]);
     }
 
     #[test]
@@ -2101,9 +2160,40 @@ mod tests {
     }
 
     #[test]
-    fn an_id_no_process_has_is_gone() {
+    fn a_look_tells_a_running_process_from_one_that_is_gone() {
         // Process ids are multiples of four, so this one is never in use.
         assert_eq!(look(0xFFFF_FFF1), Seen::Gone);
+        let mut child = std::process::Command::new("cmd")
+            .args(["/d", "/c", "exit 0"])
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        // Its id is still taken: `child` has it open.
+        assert_eq!(look(child.id()), Seen::Gone);
+        let Seen::Running {
+            started: Some(started),
+        } = look(std::process::id())
+        else {
+            panic!("this process is running");
+        };
+        // In tenths of microseconds since 1601.
+        let since_1970 = started / 10_000_000 - 11_644_473_600;
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        assert!((now - 86_400..=now).contains(&since_1970));
+    }
+
+    /// Only a path that isn't there, or another object now, needs nothing
+    /// put back. Any other failure is one.
+    #[test]
+    fn a_path_that_cannot_be_opened_is_not_one_that_is_gone() {
+        let folder = Folder::new("gone");
+        assert!(open_same(&folder.path, &folder.id).unwrap().is_some());
+        assert!(open_same(&folder.parent, &folder.id).unwrap().is_none());
+        let gone = folder.parent.join("gone");
+        assert!(open_same(&gone, &folder.id).unwrap().is_none());
+        assert!(open_same(&folder.parent.join("a|b"), &folder.id).is_err());
+        assert_eq!(live_holders(&gone).unwrap(), Vec::<String>::new());
+        assert!(live_holders(&folder.parent.join("a|b")).is_err());
     }
 
     #[test]
@@ -2146,6 +2236,7 @@ mod tests {
     #[test]
     fn the_lock_is_a_file_lock_the_system_holds() {
         let held = Lock::take().unwrap();
+        assert!(state_root().starts_with(super::super::state_dir()));
         let other = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
