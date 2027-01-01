@@ -39,9 +39,9 @@
 //!
 //! A state that can't be read is left where it is and the path stays cut:
 //! that path has less access than it should, never more, and nothing needed
-//! to put it back is lost. Every step is taken under one lock: a file in the
-//! state folder, locked by the operating system, so it holds across every
-//! Windows session of the user and is let go when a run dies.
+//! to put it back is lost. Every change to a DACL, grants included, is made
+//! under one [`Lock`], which holds across every Windows session and account
+//! and is let go when a run dies.
 
 use super::object;
 use super::object::Id;
@@ -65,7 +65,7 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::HLOCAL;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Foundation::STILL_ACTIVE;
-use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Security::ACE_HEADER;
 use windows_sys::Win32::Security::ACL;
 use windows_sys::Win32::Security::ACL_REVISION;
@@ -367,8 +367,8 @@ fn read(file: &File) -> Result<Now> {
         if account_ != account() {
             return Err(anyhow!(
                 "a run of another Windows account has it cut off, or was killed while it did; \
-                 run roomwrap on it from that account, or `icacls PATH /reset` takes off all it \
-                 has of its own"
+                 run roomwrap on it from that account or, once no run uses it, `icacls PATH \
+                 /reset` takes off all it has of its own"
             ));
         }
         mark = Some(number.try_into()?);
@@ -492,36 +492,18 @@ impl State {
         Ok(())
     }
 
-    /// The path's own explicit ACEs with the cut undone, and whether it is
-    /// protected then, given the explicit ACEs on it `now`, whether it
-    /// `is_protected`, and what it would inherit.
+    /// Whether someone took one of the copies of inherited ACEs off.
+    fn taken_off(&self, now: &[Vec<u8>], is_protected: bool) -> bool {
+        is_protected && !self.protected && self.copies.iter().any(|copy| is_off(copy, now))
+    }
+
+    /// The path's own explicit ACEs, given the explicit ones on it `now`.
     ///
     /// It starts from what is there now, so an ACE someone took off, changed
     /// or added stays that way, in the order they left. The copies of
     /// inherited ACEs go, and what the cut took out comes back in its place.
-    /// If someone took off one of the copies, inheriting again would bring it
-    /// back: the path then stays protected, with the copies of what it would
-    /// still inherit as its own.
-    fn undone(
-        &self,
-        now: &[Vec<u8>],
-        is_protected: bool,
-        inherits: impl FnOnce() -> Result<Vec<Vec<u8>>>,
-    ) -> Result<(Vec<Vec<u8>>, bool)> {
-        if now == self.written {
-            return Ok((self.saved.clone(), self.protected));
-        }
-        let taken_off = is_protected
-            && !self.protected
-            && self
-                .copies
-                .iter()
-                .any(|copy| !now.iter().any(|ace| includes(ace, copy)));
-        let mut own = if taken_off {
-            without(now, &without(&self.copies, &inherits()?))
-        } else {
-            without(now, &without(&self.copies, &without(&self.written, now)))
-        };
+    fn own(&self, now: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let mut own = without(now, &without(&self.copies, &without(&self.written, now)));
         let mut dropped = without(
             &without(&self.saved, &self.written),
             &without(now, &self.written),
@@ -540,8 +522,51 @@ impl State {
                 next += i + 1;
             }
         }
-        Ok((own, is_protected && (self.protected || taken_off)))
+        own
     }
+
+    /// What the path's explicit ACEs are with the cut undone, and whether it
+    /// is protected then, given the explicit ones on it `now`, whether it
+    /// `is_protected`, and what it would inherit.
+    ///
+    /// If someone took off one of the copies, inheriting again would bring it
+    /// back: the path then stays protected, and has what it would inherit,
+    /// but for that one, as its own.
+    fn undone(
+        &self,
+        now: &[Vec<u8>],
+        is_protected: bool,
+        inherits: impl FnOnce() -> Result<Vec<Vec<u8>>>,
+    ) -> Result<(Vec<Vec<u8>>, bool)> {
+        if !self.taken_off(now, is_protected) {
+            let as_written = now == self.written;
+            return Ok((
+                self.own(now),
+                self.protected && (is_protected || as_written),
+            ));
+        }
+        let off: Vec<_> = self.copies.iter().filter(|c| is_off(c, now)).collect();
+        let mut own = self.own(now);
+        own.extend(inherits()?.into_iter().filter(|ace| {
+            if self.copies.contains(ace) {
+                return now.contains(ace);
+            }
+            // Given to the folder above during the run. Not again to someone
+            // just taken off, nor to what a cut never copies.
+            !is_allow(ace)
+                || !allows_app_package(ace, &[2, 3])
+                    && !off
+                        .iter()
+                        .any(|off| is_allow(off) && sid_of(off) == sid_of(ace))
+        }));
+        Ok((own, true))
+    }
+}
+
+/// Whether `copy`, which a cut put on a path, is no longer there `now`, not
+/// even as part of an ACE that lets in more.
+fn is_off(copy: &[u8], now: &[Vec<u8>]) -> bool {
+    !now.iter().any(|ace| includes(ace, copy))
 }
 
 /// Where shared cut state lives.
@@ -585,8 +610,8 @@ fn held_by_older_version(path: &Path, id: &Id) -> Result<bool> {
             let aside = set_aside(&dir.join("state"), &dir)?;
             eprintln!(
                 "roomwrap: warning: an older roomwrap was killed while it had {} cut off from \
-                 what it inherits; `icacls PATH /inheritance:e` lets it inherit again, and what \
-                 it had of its own is in {}",
+                 what it inherits; once no run uses it, `icacls PATH /inheritance:e` lets it \
+                 inherit again, and what it had of its own is in {}",
                 path.display(),
                 aside.display()
             );
@@ -708,8 +733,15 @@ fn live_holders(dir: &Path) -> Result<Vec<String>> {
 
 /// One lock for every cut by this user, held while a cut is taken or let go:
 /// a lock on a file next to the state it guards, so it covers every session
-/// that shares the state, and the system lets go of it when a run dies.
-pub struct Lock(#[allow(dead_code)] std::fs::File);
+/// that shares the state, and the system lets go of it when a run dies. With it
+/// goes a lock that every account shares, so whoever holds this may change a
+/// DACL.
+#[allow(dead_code)]
+pub struct Lock {
+    // Let go of first.
+    shared: Shared,
+    file: File,
+}
 
 impl Lock {
     pub fn take() -> Result<Self> {
@@ -722,27 +754,27 @@ impl Lock {
             .truncate(false)
             .open(root.join("lock"))?;
         file.lock()?;
-        Ok(Self(file))
+        let shared = Shared::take()?;
+        Ok(Self { shared, file })
     }
 }
 
-/// A lock on one object that every Windows account shares, held while its DACL
-/// is read and written back. Each account has its own [`Lock`], so without it
-/// two could cut a path at once and the last mark would stand for both.
+/// The part of a [`Lock`] that every Windows account shares, as each keeps its
+/// own states: without it two could change one DACL at once, and the last to
+/// write would undo what the other did, mark included.
 struct Shared(HANDLE);
 
 impl Shared {
-    fn take(id: &Id) -> Result<Self> {
+    fn take() -> Result<Self> {
         // SYNCHRONIZE and MUTEX_MODIFY_STATE, for any account of the machine.
         const USE: u32 = 0x10_0001;
+        let error = || std::io::Error::last_os_error();
         let mut attributes = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: std::ptr::null_mut(),
             bInheritHandle: 0,
         };
-        let error = || std::io::Error::last_os_error();
-        let name = to_wide(format!("Global\\roomwrap-cut-{}", object::hex(id)));
-        let handle = unsafe {
+        let lock = unsafe {
             if ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 to_wide("D:(A;;0x100001;;;AU)").as_ptr(),
                 SDDL_REVISION_1,
@@ -750,24 +782,32 @@ impl Shared {
                 std::ptr::null_mut(),
             ) == 0
             {
-                return Err(error()).context("lock it");
+                return Err(error()).context("lock every account's permission changes");
             }
+            let name = to_wide("Global\\roomwrap-permissions");
             let handle = CreateMutexExW(&attributes, name.as_ptr(), 0, USE);
             let failed = handle.is_null().then(error);
             LocalFree(attributes.lpSecurityDescriptor as HLOCAL);
             if let Some(e) = failed {
-                return Err(e).context("lock it");
+                return Err(e).context("lock every account's permission changes");
             }
-            handle
+            Self(handle)
         };
-        let lock = Self(handle);
-        // An account that died with it let go of it, and left the DACL whole.
-        match unsafe { WaitForSingleObject(handle, 600_000) } {
-            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(lock),
-            _ => Err(anyhow!(
-                "another Windows account has been changing it for too long"
-            )),
+        // Runs of this account wait for each other before this.
+        for (wait, warn) in [(5_000, true), (600_000, false)] {
+            match unsafe { WaitForSingleObject(lock.0, wait) } {
+                // An account whose run died with it left the DACL whole.
+                WAIT_OBJECT_0 | WAIT_ABANDONED => return Ok(lock),
+                WAIT_TIMEOUT if warn => eprintln!(
+                    "roomwrap: waiting for a run of another Windows account to change permissions"
+                ),
+                WAIT_TIMEOUT => {}
+                _ => return Err(error()).context("lock every account's permission changes"),
+            }
         }
+        Err(anyhow!(
+            "a run of another Windows account has been changing permissions for too long"
+        ))
     }
 }
 
@@ -908,8 +948,8 @@ fn as_explicit(mut ace: Vec<u8>) -> Vec<u8> {
 /// What to do about a path whose cut can't be undone.
 fn kept(dir: &Path) -> String {
     format!(
-        "it stays cut off from what it inherits; `icacls PATH /reset` lets it inherit again, \
-         without what it had of its own; see {}",
+        "it stays cut off from what it inherits; once no run uses it, `icacls PATH /reset` lets \
+         it inherit again, without what it had of its own; see {}",
         dir.display()
     )
 }
@@ -917,8 +957,7 @@ fn kept(dir: &Path) -> String {
 /// Undo the cut on the open object at `path` and forget it, and say whether
 /// there was one: without a mark it was undone already, or someone replaced
 /// the whole DACL, and it stays as it is. On any error the state stays where
-/// it is, for a later run or the user to put the path back from. The caller
-/// holds the [`Shared`] lock on it.
+/// it is, for a later run or the user to put the path back from.
 fn undo(path: &Path, file: &File, dir: &Path) -> Result<bool> {
     let kept = || kept(dir);
     let now = read(file)?;
@@ -1007,7 +1046,6 @@ pub unsafe fn carve(path: &Path, id: &Id, sids: &[*mut c_void]) -> Result<Carve>
         ));
     }
     let file = open_same(path, id)?.ok_or_else(|| anyhow!("changed while setting up"))?;
-    let _shared = Shared::take(id)?;
     let mut now = read(&file)?;
     let mut state = State::load(&dir, now.mark);
     if matches!(state, Ok(Some(_))) && live_holders(&dir)?.is_empty() {
@@ -1031,19 +1069,18 @@ pub unsafe fn carve(path: &Path, id: &Id, sids: &[*mut c_void]) -> Result<Carve>
             // Another run holds the cut: take out this run's capabilities
             // too. Should the path inherit again meanwhile (changed by hand),
             // cut it again.
-            let (saved, protected) =
-                state.undone(&explicit(&all), now.protected, || inheritable(path, &file))?;
-            let copies = if protected && !state.protected {
-                // Kept from inheriting from now on: the copies that stay are
-                // its own, and the others go when the cut is undone.
-                without(&kept, &saved)
-            } else {
-                [state.copies, copies].concat()
-            };
+            let explicit = explicit(&all);
             Some(State {
-                protected,
-                saved,
-                copies,
+                protected: state.protected && (now.protected || explicit == state.written),
+                saved: state.own(&explicit),
+                // One someone took off stays here: that it is missing is how
+                // the end of the cut knows.
+                copies: if now.protected {
+                    state.copies
+                } else {
+                    let back = |copy: &Vec<u8>| explicit.contains(copy);
+                    [state.copies.into_iter().filter(back).collect(), copies].concat()
+                },
                 written: kept,
             })
         }
@@ -1067,8 +1104,8 @@ pub unsafe fn carve(path: &Path, id: &Id, sids: &[*mut c_void]) -> Result<Carve>
                 };
                 eprintln!(
                     "roomwrap: warning: {} was cut off from what it inherits, and its saved ACEs \
-                     {what}; the ones it has now count as its own, and `icacls PATH /reset` lets \
-                     it inherit again",
+                     {what}; the ones it has now count as its own, and once no run uses it, \
+                     `icacls PATH /reset` lets it inherit again",
                     path.display()
                 );
             }
@@ -1089,6 +1126,7 @@ pub unsafe fn carve(path: &Path, id: &Id, sids: &[*mut c_void]) -> Result<Carve>
             let number: Number = *Sha256::digest(seed.as_bytes()).first_chunk().unwrap();
             if let Err(e) = state.write(&dir, &number) {
                 let _ = std::fs::remove_file(state_file(&dir, &number));
+                let _ = std::fs::remove_dir(&dir);
                 return Err(e).context("save its ACEs");
             }
             (number, state.written.clone())
@@ -1142,15 +1180,19 @@ impl Carve {
             }
             _ => {}
         }
-        // A run of an older version that started meanwhile saved the path as
-        // cut, and leaves it so: the next run puts it back.
-        if !live_holders(&self.dir)?.is_empty() || held_by_older_version(&self.path, &self.id)? {
+        if !live_holders(&self.dir)?.is_empty() {
             return Ok(());
+        }
+        // One that started meanwhile saved the path as cut, and leaves it so.
+        if held_by_older_version(&self.path, &self.id)? {
+            return Err(anyhow!(
+                "a run of an older roomwrap has it cut off too; it stays so until the next run \
+                 that cuts it"
+            ));
         }
         let file = open_same(&self.path, &self.id)?
             .ok_or_else(|| anyhow!("it is gone or was replaced since it was cut"))
             .with_context(|| kept(&self.dir))?;
-        let _shared = Shared::take(&self.id)?;
         if !undo(&self.path, &file, &self.dir)? {
             return Err(anyhow!(
                 "someone replaced it during the run; it stays as it is now"
@@ -1781,7 +1823,7 @@ mod tests {
         let held = folder.cut();
         let closed = get(&folder.path);
         let older = older_hold(&folder.id, &holder_name());
-        held.restore().unwrap();
+        assert!(held.restore().is_err(), "it says so");
         assert_eq!(get(&folder.path), closed);
         std::fs::remove_dir_all(&older).unwrap();
         // One on another object is no trouble, and neither is one that died:
@@ -1837,23 +1879,52 @@ mod tests {
         assert_eq!(now.len(), all - 3);
     }
 
-    /// The same when another run cut it again in between.
+    /// The same whenever it happens beside a second run, and what the folder
+    /// above came to keep out meanwhile is kept out.
     #[test]
-    fn what_the_folder_above_took_off_between_two_cuts_does_not_stay() {
-        let folder = Folder::new("above-between");
-        let [users, guests] = [USERS, GUESTS].map(|sid| entry(0, sid, READ, BELOW));
+    fn a_path_kept_from_inheriting_follows_the_folder_above_until_the_end() {
+        let folder = Folder::new("above-until");
         let all = entry(0, EVERYONE, FULL, BELOW);
-        set(&folder.parent, &[all.clone(), users.clone(), guests], true);
-        let first = folder.cut();
-        edit(&folder.path, |aces| aces.retain(|ace| *ace != users));
-        set(&folder.parent, &[all.clone(), users], true);
-        let second = folder.cut();
-        // Something else on it, so that it isn't just as the cut left it.
+        let [users, guests] = [USERS, GUESTS].map(|sid| entry(0, sid, READ, BELOW));
+        let deny = entry(1, GUESTS, MODIFY, BELOW);
         let more = entry(0, EVERYONE, READ, 0);
-        edit(&folder.path, |aces| aces.push(more.clone()));
-        first.restore().unwrap();
-        second.restore().unwrap();
-        assert_eq!(get(&folder.path), (vec![all, more], true));
+        for (when, edited) in [(0, false), (1, false), (1, true), (2, false)] {
+            set(&folder.path, &[], false);
+            set(
+                &folder.parent,
+                &[all.clone(), users.clone(), guests.clone()],
+                true,
+            );
+            let change = || {
+                set(
+                    &folder.parent,
+                    &[deny.clone(), all.clone(), users.clone()],
+                    true,
+                )
+            };
+            let first = folder.cut();
+            edit(&folder.path, |aces| aces.retain(|ace| *ace != users));
+            if when == 0 {
+                change();
+            }
+            let second = folder.cut();
+            if edited {
+                edit(&folder.path, |aces| aces.insert(0, more.clone()));
+            }
+            if when == 1 {
+                change();
+            }
+            first.restore().unwrap();
+            if when == 2 {
+                change();
+            }
+            second.restore().unwrap();
+            let mut left = vec![deny.clone(), all.clone()];
+            if edited {
+                left.insert(0, more.clone());
+            }
+            assert_eq!(get(&folder.path), (left, true), "{when} {edited}");
+        }
     }
 
     /// What is moved into a folder keeps the grants of where it came from
@@ -1881,7 +1952,7 @@ mod tests {
     #[test]
     fn a_cut_waits_for_another_account_to_finish_its_own() {
         let folder = Folder::new("shared-lock");
-        let theirs = Shared::take(&folder.id).unwrap();
+        let theirs = Shared::take().unwrap();
         let (path, id) = (folder.path.clone(), folder.id);
         let cutting = std::thread::spawn(move || unsafe { carve(&path, &id, &[]) }.is_err());
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -1979,18 +2050,28 @@ mod tests {
         assert!(!includes(&entry(0, USERS, READ, 0xA), &read));
     }
 
-    /// Taking a run's grants off rewrites the DACL, so it must not do that
-    /// while a run is cutting the same path.
+    /// Putting a run's grants on and taking them off rewrites the DACL too, so
+    /// neither may happen while a run, of any account, is cutting the path.
     #[test]
-    fn revoking_waits_for_the_lock() {
-        let folder = Folder::new("revoke");
-        let policy = crate::Policy::new().bind(&folder.path);
-        let held = Lock::take().unwrap();
-        let revoking = std::thread::spawn(move || crate::revoke(&policy));
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        assert!(!revoking.is_finished());
-        drop(held);
-        revoking.join().unwrap().unwrap();
+    fn grants_change_only_under_the_lock_every_account_shares() {
+        let folder = Folder::new("grants-lock");
+        let granting = |policy: crate::Policy| {
+            let (rules, pins) = super::super::resolve_rules(&policy).unwrap();
+            super::super::prepare(&policy.profile, &rules, &pins).unwrap();
+        };
+        let revoking = |policy: crate::Policy| crate::revoke(&policy).unwrap();
+        for change in [granting as fn(crate::Policy), revoking] {
+            let policy = crate::Policy::new().bind(&folder.path);
+            let theirs = Shared::take().unwrap();
+            let before = get(&folder.path);
+            let changing = std::thread::spawn(move || change(policy));
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            assert!(!changing.is_finished());
+            assert_eq!(get(&folder.path), before);
+            drop(theirs);
+            changing.join().unwrap();
+            assert_ne!(get(&folder.path), before);
+        }
     }
 
     #[test]
