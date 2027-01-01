@@ -87,7 +87,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+      # The runner is thrown away after this, so the tests that change the whole machine run too.
       - run: cargo test --no-fail-fast -- --nocapture
+        env:
+          ROOMWRAP_TEST_DISPOSABLE: 1
       # The runner is an administrator, and most users are not.
       - run: .github/scripts/without-admin.ps1
       - run: cargo build --release

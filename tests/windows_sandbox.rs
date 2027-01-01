@@ -501,8 +501,18 @@ fn network_is_on_by_default() {
     assert!(stdout(&out).contains("HTTP/"));
 }
 
-/// Puts the loopback exemption back the way CI found it (off), even when the
-/// test fails halfway.
+/// Whether this machine was given to the tests whole, which some need because they change it for
+/// every program and user. CI says so. It takes an administrator too.
+fn disposable() -> bool {
+    let disposable = std::env::var_os("ROOMWRAP_TEST_DISPOSABLE").is_some_and(|set| set == "1");
+    if !disposable {
+        eprintln!("skipping: changes the whole machine, see Development in README.md");
+    }
+    disposable
+}
+
+/// Puts the loopback exemption back the way the test found it (off), even
+/// when it fails halfway.
 struct LoopbackOff;
 
 impl Drop for LoopbackOff {
@@ -524,19 +534,9 @@ fn curl_local(mut roomwrap: Command, port: u16) -> Output {
 /// this test talks to localhost.
 #[test]
 fn reaches_localhost_once_an_administrator_allows_it() {
-    let off = Command::new(ROOMWRAP)
-        .arg("--disallow-loopback")
-        .output()
-        .expect("run roomwrap");
-    show("--disallow-loopback", &off);
-    if !off.status.success() {
-        // Not elevated: CI runs elevated, so only a local run gets here.
-        assert!(String::from_utf8_lossy(&off.stderr).contains("administrator"));
-        eprintln!("skipping: not running as an administrator");
+    if !disposable() {
         return;
     }
-    let _guard = LoopbackOff;
-
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -559,8 +559,9 @@ fn reaches_localhost_once_an_administrator_allows_it() {
     let blocked = curl_local(fx.roomwrap(), port);
     assert!(
         !blocked.status.success(),
-        "reached localhost before --allow-loopback"
+        "--allow-loopback was already run here, or isn't needed"
     );
+    let _guard = LoopbackOff;
 
     let allow = Command::new(ROOMWRAP)
         .arg("--allow-loopback")

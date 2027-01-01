@@ -272,6 +272,24 @@ fn reaches_localhost_unless_the_network_is_cut() {
     server.join().unwrap();
 }
 
+/// Every run resolves paths here, so the Windows setup has nothing to do.
+#[test]
+fn resolves_paths_without_the_windows_setup() {
+    for flag in ["--allow-realpath", "--disallow-realpath"] {
+        let out = Command::new(ROOMWRAP).arg(flag).output().unwrap();
+        assert!(out.status.success());
+        assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    }
+    let fx = Fixture::new("realpath");
+    for options in [&[][..], &["--realpath"]] {
+        let mut rw = fx.roomwrap();
+        rw.args(options);
+        let out = sh(rw, "realpath .");
+        assert!(out.status.success());
+        assert!(stdout(&out).trim().ends_with("/work"));
+    }
+}
+
 #[test]
 fn gives_each_run_its_own_temp_dir() {
     let script = "test -z \"$(ls -A \"$TMPDIR\")\" && echo tmp > \"$TMPDIR/probe.txt\" \

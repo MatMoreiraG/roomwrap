@@ -77,6 +77,13 @@ roomwrap options:
                            localhost. Nothing to do on macOS
   --disallow-loopback      Windows: alone, as an administrator: undo
                            --allow-loopback
+  --realpath               Windows: let COMMAND resolve paths, which some
+                           programs need to start. Needs --allow-realpath once
+  --allow-realpath         Windows: alone, as an administrator, once (an
+                           installer does it): let runs with --realpath
+                           resolve paths. Nothing to do on macOS
+  --disallow-realpath      Windows: alone, as an administrator: undo
+                           --allow-realpath
   -h, --help               show this help
   --version                show the version
 
@@ -87,9 +94,13 @@ enum Action {
     Help,
     Version,
     Run(Policy, Command),
+    /// With `--realpath`.
+    RunWithRealpath(Policy, Command),
     Revoke(Policy),
     /// `true` for `--allow-loopback`, `false` for `--disallow-loopback`.
     Loopback(bool),
+    /// `true` for `--allow-realpath`, `false` for `--disallow-realpath`.
+    Realpath(bool),
 }
 
 /// What roomwrap does with a bubblewrap option it cannot honor.
@@ -208,6 +219,7 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
     // Environment changes, kept in the order given, as bubblewrap applies them.
     let mut env_ops: Vec<EnvChange> = Vec::new();
     let mut revoke = false;
+    let mut realpath = false;
     let first = args.first().cloned().unwrap_or_default();
     let mut iter = args.into_iter();
     let mut argv: Vec<String> = Vec::new();
@@ -224,11 +236,20 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
                 break;
             }
             "-h" | "--help" => return Ok((Action::Help, warnings)),
-            "--allow-loopback" | "--disallow-loopback" => {
+            "--allow-loopback"
+            | "--disallow-loopback"
+            | "--allow-realpath"
+            | "--disallow-realpath" => {
                 if iter.next().is_some() || !argv.is_empty() || flag != first {
                     return Err(format!("{flag} takes no other options"));
                 }
-                return Ok((Action::Loopback(flag == "--allow-loopback"), warnings));
+                let allow = flag.starts_with("--allow-");
+                let action = if flag.ends_with("loopback") {
+                    Action::Loopback(allow)
+                } else {
+                    Action::Realpath(allow)
+                };
+                return Ok((action, warnings));
             }
             "--version" => return Ok((Action::Version, warnings)),
             "--bind" | "--bind-try" | "--dev-bind" | "--dev-bind-try" | "--ro-bind"
@@ -254,6 +275,7 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
             "--unshare-net" | "--unshare-all" => policy = policy.network(Network::Deny),
             "--share-net" => policy = policy.network(Network::Allow),
             "--share-desktop" => policy = policy.desktop(Desktop::Shared),
+            "--realpath" => realpath = true,
             "--new-session" => policy = policy.new_session(true),
             "--chdir" => chdir = Some(PathBuf::from(value(&mut iter, flag)?)),
             "--setenv" => {
@@ -310,7 +332,32 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
             EnvChange::Unset(key) => command.env_remove(key),
         };
     }
-    Ok((Action::Run(policy, command), warnings))
+    let run = if realpath {
+        Action::RunWithRealpath
+    } else {
+        Action::Run
+    };
+    Ok((run(policy, command), warnings))
+}
+
+/// The exit code for `result`, with its error on stderr.
+fn finish(result: Result<(), roomwrap::Error>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("roomwrap: {e}");
+            ExitCode::from(ROOMWRAP_FAILURE)
+        }
+    }
+}
+
+/// Ends roomwrap the way the command ended.
+fn ran(result: Result<roomwrap::ExitCode, roomwrap::Error>) -> ExitCode {
+    match result {
+        // Windows exit codes are 32-bit; std::process::exit keeps them whole.
+        Ok(code) => std::process::exit(code as i32),
+        Err(e) => finish(Err(e)),
+    }
 }
 
 fn main() -> ExitCode {
@@ -342,35 +389,15 @@ fn main() -> ExitCode {
             println!("roomwrap {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Action::Revoke(policy) => match roomwrap::revoke(&policy) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("roomwrap: {e}");
-                ExitCode::from(ROOMWRAP_FAILURE)
-            }
-        },
-        Action::Loopback(allow) => {
-            let result = if allow {
-                roomwrap::allow_loopback()
-            } else {
-                roomwrap::disallow_loopback()
-            };
-            match result {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("roomwrap: {e}");
-                    ExitCode::from(ROOMWRAP_FAILURE)
-                }
-            }
+        Action::Revoke(policy) => finish(roomwrap::revoke(&policy)),
+        Action::Loopback(true) => finish(roomwrap::allow_loopback()),
+        Action::Loopback(false) => finish(roomwrap::disallow_loopback()),
+        Action::Realpath(true) => finish(roomwrap::allow_realpath()),
+        Action::Realpath(false) => finish(roomwrap::disallow_realpath()),
+        Action::Run(policy, command) => ran(roomwrap::run(&policy, &command)),
+        Action::RunWithRealpath(policy, command) => {
+            ran(roomwrap::run_with_realpath(&policy, &command))
         }
-        Action::Run(policy, command) => match roomwrap::run(&policy, &command) {
-            // Windows exit codes are 32-bit; std::process::exit keeps them whole.
-            Ok(code) => std::process::exit(code as i32),
-            Err(e) => {
-                eprintln!("roomwrap: {e}");
-                ExitCode::from(ROOMWRAP_FAILURE)
-            }
-        },
     }
 }
 
@@ -497,6 +524,14 @@ mod tests {
     }
 
     #[test]
+    fn realpath_is_asked_for() {
+        assert_eq!(
+            action(&["--realpath", "c"]),
+            Action::RunWithRealpath(Policy::new(), Command::new("c"))
+        );
+    }
+
+    #[test]
     fn share_desktop_opts_out_of_the_private_desktop() {
         assert_eq!(
             action(&["--share-desktop", "c"]),
@@ -596,6 +631,10 @@ mod tests {
             (&["--new-session"], policy(|p| p.new_session(true))),
             (&["--share-desktop"], policy(|p| p.desktop(Desktop::Shared))),
             (&["--profile", "x"], policy(|p| p.profile("x"))),
+            (
+                &["--realpath"],
+                Action::RunWithRealpath(Policy::new(), Command::new("c")),
+            ),
         ];
         for (line, action) in &doing {
             let (parsed, warnings) = parse(args(&[*line, &["c"]].concat())).unwrap();
@@ -607,7 +646,14 @@ mod tests {
             // These take no command and have tests of their own.
             assert!(
                 doing.iter().any(|(line, _)| line[0] == flag)
-                    || ["--revoke", "--allow-loopback", "--disallow-loopback"].contains(&flag),
+                    || [
+                        "--revoke",
+                        "--allow-loopback",
+                        "--disallow-loopback",
+                        "--allow-realpath",
+                        "--disallow-realpath"
+                    ]
+                    .contains(&flag),
                 "{flag} has no line above"
             );
         }
@@ -698,9 +744,11 @@ mod tests {
     }
 
     #[test]
-    fn loopback_flags_stand_alone() {
+    fn setup_flags_stand_alone() {
         assert_eq!(action(&["--allow-loopback"]), Action::Loopback(true));
         assert_eq!(action(&["--disallow-loopback"]), Action::Loopback(false));
+        assert_eq!(action(&["--allow-realpath"]), Action::Realpath(true));
+        assert_eq!(action(&["--disallow-realpath"]), Action::Realpath(false));
         assert_eq!(
             parse(args(&["--allow-loopback", "cmd"])).unwrap_err(),
             "--allow-loopback takes no other options"
@@ -709,6 +757,16 @@ mod tests {
             parse(args(&["--unshare-net", "--disallow-loopback"])).unwrap_err(),
             "--disallow-loopback takes no other options"
         );
+        for rest in ["cmd", "--allow-loopback", "--realpath"] {
+            assert_eq!(
+                parse(args(&["--allow-realpath", rest])).unwrap_err(),
+                "--allow-realpath takes no other options"
+            );
+            assert_eq!(
+                parse(args(&[rest, "--disallow-realpath"])).is_err(),
+                rest != "cmd"
+            );
+        }
     }
 
     #[test]
@@ -724,7 +782,14 @@ mod tests {
         if cfg!(any(windows, target_os = "macos")) {
             return;
         }
-        let err = roomwrap::run(&Policy::new(), &Command::new("true")).unwrap_err();
-        assert!(matches!(err, roomwrap::Error::Unsupported(_)));
+        let (policy, command) = (Policy::new(), Command::new("true"));
+        for err in [
+            roomwrap::run(&policy, &command).unwrap_err(),
+            roomwrap::run_with_realpath(&policy, &command).unwrap_err(),
+            roomwrap::allow_realpath().unwrap_err(),
+            roomwrap::disallow_realpath().unwrap_err(),
+        ] {
+            assert!(matches!(err, roomwrap::Error::Unsupported(_)));
+        }
     }
 }

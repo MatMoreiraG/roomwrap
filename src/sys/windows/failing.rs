@@ -126,7 +126,7 @@ impl Tree {
         let command = Command::new("cmd.exe")
             .args(["/d", "/c", script])
             .current_dir(&self.work);
-        super::run(&policy, &command)
+        super::run(&policy, &command, false)
     }
 
     fn access(&self) -> Vec<Access> {

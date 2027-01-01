@@ -44,7 +44,7 @@ fn a_run_may_fail_at_any_step() {
         .current_dir(&work);
     let run = || {
         let _ = std::fs::remove_file(work.join("late.txt"));
-        crate::sys::run(&policy, &command)
+        crate::sys::run(&policy, &command, false)
     };
     assert_eq!(run(), Ok(0));
     assert_eq!(temp_folders(), Vec::<PathBuf>::new());

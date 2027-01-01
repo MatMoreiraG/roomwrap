@@ -19,6 +19,8 @@ pub(crate) use windows::disallow_loopback;
 pub(crate) use windows::revoke;
 #[cfg(windows)]
 pub(crate) use windows::run;
+#[cfg(windows)]
+pub(crate) use windows::set_realpath;
 
 #[cfg(target_os = "macos")]
 pub(crate) use macos::allow_loopback;
@@ -28,6 +30,8 @@ pub(crate) use macos::disallow_loopback;
 pub(crate) use macos::revoke;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::run;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::set_realpath;
 
 #[cfg(not(any(windows, target_os = "macos")))]
 mod unsupported {
@@ -39,7 +43,11 @@ mod unsupported {
     const MESSAGE: &str =
         "roomwrap only confines commands on Windows and macOS; use bubblewrap (bwrap) on Linux";
 
-    pub(crate) fn run(_policy: &Policy, _command: &Command) -> Result<ExitCode, Error> {
+    pub(crate) fn run(
+        _policy: &Policy,
+        _command: &Command,
+        _realpath: bool,
+    ) -> Result<ExitCode, Error> {
         Err(Error::Unsupported(MESSAGE.to_string()))
     }
 
@@ -54,6 +62,10 @@ mod unsupported {
     pub(crate) fn disallow_loopback() -> Result<(), Error> {
         Err(Error::Unsupported(MESSAGE.to_string()))
     }
+
+    pub(crate) fn set_realpath(_allow: bool) -> Result<(), Error> {
+        Err(Error::Unsupported(MESSAGE.to_string()))
+    }
 }
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) use unsupported::allow_loopback;
@@ -63,3 +75,5 @@ pub(crate) use unsupported::disallow_loopback;
 pub(crate) use unsupported::revoke;
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) use unsupported::run;
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) use unsupported::set_realpath;

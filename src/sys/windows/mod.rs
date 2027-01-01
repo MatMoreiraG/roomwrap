@@ -36,6 +36,7 @@ mod failing;
 mod loopback;
 mod object;
 mod proc_thread_attr;
+mod realpath;
 mod spawn;
 mod winutil;
 
@@ -400,6 +401,8 @@ pub(crate) fn disallow_loopback() -> Result<(), Error> {
     loopback::set_exemption(false)
 }
 
+pub(crate) use realpath::set as set_realpath;
+
 pub(crate) fn system_root() -> PathBuf {
     std::env::var_os("SystemRoot")
         .map(PathBuf::from)
@@ -436,12 +439,16 @@ fn working_dir(command: &Command, rules: &[(PathBuf, Access)]) -> Result<PathBuf
 /// Capability that opens the null device to every roomwrap container.
 const NUL_CAPABILITY: &str = "roomwrap.device.nul";
 
-pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error> {
+pub(crate) fn run(policy: &Policy, command: &Command, realpath: bool) -> Result<ExitCode, Error> {
     let (rules, pins) = resolve_rules(policy)?;
     let cwd = working_dir(command, &rules)?;
     let container = Container::create(policy)?;
     let rule_caps = prepare(&policy.profile, &rules, &pins)?;
     let nul = Sid::capability(NUL_CAPABILITY)?;
+    let mount_manager = match realpath {
+        true => Some(Sid::capability(realpath::CAPABILITY)?),
+        false => None,
+    };
     let network: Vec<Sid> = match policy.network {
         Network::Allow => appcontainer::NETWORK_CAPABILITIES
             .iter()
@@ -450,6 +457,7 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
         Network::Deny => Vec::new(),
     };
     let held: Vec<*mut c_void> = std::iter::once(nul.as_ptr())
+        .chain(mount_manager.iter().map(Sid::as_ptr))
         .chain(network.iter().map(Sid::as_ptr))
         .chain(std::iter::once(container.sid.as_ptr()))
         .collect();
@@ -460,6 +468,7 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
     }
     let mut caps: Vec<*mut c_void> = rule_caps.iter().map(|(_, sid)| sid.as_ptr()).collect();
     caps.push(nul.as_ptr());
+    caps.extend(mount_manager.iter().map(Sid::as_ptr));
     caps.extend(network.iter().map(Sid::as_ptr));
 
     let mut desktop = match policy.desktop {
