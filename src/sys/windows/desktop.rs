@@ -348,8 +348,11 @@ mod tests {
             LocalFree(out as HLOCAL);
             LocalFree(sd as HLOCAL);
             // Other tests have their containers on it at the same time.
-            let text = text.trim_end_matches('\0').split_inclusive(')');
-            text.filter(|ace| !ace.contains(";;;S-1-15-2-")).collect()
+            let text = text.trim_end_matches('\0').replace(')', ")\n");
+            let text = text.replace('(', "\n(");
+            text.lines()
+                .filter(|ace| !ace.contains(";;;S-1-15-2-"))
+                .collect()
         }
     }
 

@@ -607,9 +607,7 @@ mod tests {
             // These take no command and have tests of their own.
             assert!(
                 doing.iter().any(|(line, _)| line[0] == flag)
-                    || flag == "--revoke"
-                    || flag.starts_with("--allow-")
-                    || flag.starts_with("--disallow-"),
+                    || ["--revoke", "--allow-loopback", "--disallow-loopback"].contains(&flag),
                 "{flag} has no line above"
             );
         }

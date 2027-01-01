@@ -772,7 +772,7 @@ struct Shared(HANDLE);
 
 impl Shared {
     fn take() -> Result<Self> {
-        step("lock it")?;
+        step("lock every account out")?;
         // SYNCHRONIZE and MUTEX_MODIFY_STATE, for any account of the machine.
         const USE: u32 = 0x10_0001;
         let error = || std::io::Error::last_os_error();

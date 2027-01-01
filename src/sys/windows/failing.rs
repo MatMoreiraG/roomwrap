@@ -256,9 +256,11 @@ fn a_run_may_fail_at_any_step_beside_another() {
     let tree = Tree::new("failing-beside", Network::Deny);
     let before = tree.access();
     std::thread::scope(|scope| {
-        // It goes on trying to read what is hidden.
+        // It goes on trying to read what is hidden, and can read the rest.
+        std::fs::write(tree.work.join("plain.txt"), "still reading\n").unwrap();
         let script = "for /l %i in (1,1,20000) do @(if exist stop.txt exit 0) & \
-                      (type secret\\key.txt >> beside.txt) 2>nul & ping -n 1 0 >nul 2>&1";
+                      (type secret\\key.txt & type plain.txt) >>beside.txt 2>>errors.txt & \
+                      ping -n 1 0 >>errors.txt 2>&1";
         let other = scope.spawn(|| tree.run_script(script));
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let waited = std::time::Instant::now();
@@ -279,6 +281,7 @@ fn a_run_may_fail_at_any_step_beside_another() {
     assert_eq!(tree.states(), 0);
     let read = std::fs::read_to_string(tree.work.join("beside.txt")).unwrap();
     assert!(!read.contains("roomwrap-secret"), "opened to the other run");
+    assert!(read.contains("still reading"), "it read nothing at all");
 }
 
 fn fail_at_each_step(tree: &Tree, others: &[PathBuf]) {

@@ -2305,6 +2305,7 @@ fn run_from_a_job_helper() {
     enter_a_job();
     let out = run_helper(Fixture::new("job-inner").roomwrap(), "job_helper");
     assert!(out.status.success());
+    assert!(stdout(&out).contains("in a job"));
     println!("ran it");
 }
 
