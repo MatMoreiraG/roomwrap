@@ -646,6 +646,43 @@ mod tests {
     }
 
     #[test]
+    fn only_the_terminal_the_input_is_on_can_be_read() {
+        let p = profile(
+            &[],
+            &[],
+            Network::Deny,
+            Desktop::Private,
+            &[("/dev/ttys1".into(), true), ("/dev/ttys2".into(), false)],
+            &test_mark(),
+            &test_extra(),
+        );
+        let ops = |tty: &str| {
+            let name = param_of(&p, tty);
+            let lines: Vec<&str> = p.text.lines().filter(|l| l.contains(&name)).collect();
+            assert_eq!(lines.len(), 1);
+            lines[0].split(" (literal").next().unwrap()
+        };
+        assert_eq!(
+            ops("/dev/ttys1"),
+            "(allow file-read* file-write* file-ioctl"
+        );
+        assert_eq!(
+            ops("/dev/ttys2"),
+            "(allow file-read-metadata file-write-data file-ioctl"
+        );
+        let none = profile(
+            &[],
+            &[],
+            Network::Deny,
+            Desktop::Private,
+            &[],
+            &test_mark(),
+            &test_extra(),
+        );
+        assert!(!none.text.contains("file-ioctl )"), "{}", none.text);
+    }
+
+    #[test]
     fn network_and_desktop_are_off_unless_allowed() {
         let off = profile(
             &[],

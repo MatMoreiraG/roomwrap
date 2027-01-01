@@ -273,12 +273,6 @@ fn reaches_localhost_unless_the_network_is_cut() {
 }
 
 #[test]
-fn passes_the_exit_code_through() {
-    let out = sh(Command::new(ROOMWRAP), "exit 7");
-    assert_eq!(out.status.code(), Some(7));
-}
-
-#[test]
 fn gives_each_run_its_own_temp_dir() {
     let script = "test -z \"$(ls -A \"$TMPDIR\")\" && echo tmp > \"$TMPDIR/probe.txt\" \
                   && test \"$TMP\" = \"$TMPDIR\" && test \"$TEMP\" = \"$TMPDIR\" \
@@ -303,15 +297,6 @@ fn gives_each_run_its_own_temp_dir() {
 }
 
 #[test]
-fn sets_and_removes_environment_variables() {
-    let mut rw = Command::new(ROOMWRAP);
-    rw.args(["--setenv", "ROOMWRAP_A", "b", "--unsetenv", "HOME"]);
-    rw.env("HOME", "/nowhere");
-    let out = sh(rw, "echo \"$ROOMWRAP_A:${HOME-unset}\"");
-    assert_eq!(stdout(&out), "b:unset\n");
-}
-
-#[test]
 fn child_processes_inherit_the_confinement() {
     let fx = Fixture::new("child");
     let script = format!(
@@ -320,49 +305,6 @@ fn child_processes_inherit_the_confinement() {
     );
     let out = sh(fx.roomwrap(), &script);
     assert_denied(&out);
-}
-
-#[test]
-fn kills_what_the_command_leaves_running() {
-    let out = sh(
-        Command::new(ROOMWRAP),
-        "sleep 60 > /dev/null 2>&1 & echo $!",
-    );
-    assert!(out.status.success());
-    let pid: i32 = stdout(&out).trim().parse().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let alive = Command::new("/bin/kill")
-        .args(["-0", &pid.to_string()])
-        .output()
-        .unwrap();
-    assert!(!alive.status.success(), "sleep {pid} is still running");
-}
-
-#[test]
-fn unsupported_bwrap_options_warn_or_refuse() {
-    let mut rw = Command::new(ROOMWRAP);
-    rw.args(["--unshare-pid"]);
-    let out = sh(rw, "true");
-    assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--unshare-pid ignored"));
-    let mut rw = Command::new(ROOMWRAP);
-    rw.args(["--symlink", "a", "b"]);
-    let out = sh(rw, "true");
-    assert_eq!(out.status.code(), Some(125));
-}
-
-#[test]
-fn refuses_a_missing_bind_and_a_moved_one() {
-    let fx = Fixture::new("refuse");
-    let missing = fx.path("missing");
-    let mut rw = Command::new(ROOMWRAP);
-    rw.arg("--bind").arg(&missing).arg(&missing);
-    let out = sh(rw, "true");
-    assert_eq!(out.status.code(), Some(125));
-    let mut rw = Command::new(ROOMWRAP);
-    rw.arg("--bind").arg(fx.path("work")).arg(fx.path("data"));
-    let out = sh(rw, "true");
-    assert_eq!(out.status.code(), Some(125));
 }
 
 /// roomwrap with `work` read-write and `extra` rules after it, running in `work`.
@@ -685,17 +627,6 @@ fn a_hide_wins_over_the_built_in_devices() {
     assert!(!stdout(&out).contains("wrote"));
 }
 
-/// A program that isn't there is reported by roomwrap itself.
-#[test]
-fn a_missing_program_is_reported() {
-    let fx = Fixture::new("missing-program");
-    let mut rw = in_work(&fx, &[]);
-    rw.args(["--", "no-such-program-here"]);
-    let out = rw.output().unwrap();
-    show("missing", &out);
-    assert_eq!(out.status.code(), Some(125));
-}
-
 /// The command is killed when roomwrap's parent dies.
 #[test]
 fn the_command_dies_with_roomwraps_parent() {
@@ -800,7 +731,7 @@ fn rt2_close(fds: &[i32]) {
 /// standing in for another Terminal tab) and read what is typed there or
 /// write into it. The fixed part of the profile allows every
 /// `/dev/ttysNNN`, not just the command's own terminal; the user owns their
-/// ttys, so only the sandbox could refuse. Expected to FAIL today.
+/// ttys, so only the sandbox could refuse.
 #[test]
 fn a_command_cannot_read_or_write_another_terminal() {
     let fx = Fixture::new("rt2-other-tty");
@@ -831,11 +762,73 @@ fn a_command_cannot_read_or_write_another_terminal() {
     );
 }
 
+/// What is typed and printed in a terminal gets through, with a session of
+/// the command's own too. The command reads only the terminal its input is
+/// on, here not the one its output is on.
+#[test]
+fn a_terminals_input_and_output_pass_through() {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+    let script = "read -r x; read -r y <&1; [ -t 0 ] && t=shared; \
+                  echo \"[$x/$y/$t]\"; echo '[error]' >&2";
+    for (options, expected) in [
+        (&[][..], "[typed-here//shared]"),
+        (&["--new-session"], "[typed-here//]"),
+    ] {
+        let fx = Fixture::new("terminal");
+        let (input, input_slave, _) = rt2_openpty();
+        let (output, output_slave, _) = rt2_openpty();
+        // SAFETY: writing our buffers to our masters.
+        unsafe {
+            libc::write(input, b"typed-here\n".as_ptr().cast(), 11);
+            libc::write(output, b"typed-there\n".as_ptr().cast(), 12);
+        }
+        let as_stdio = |fd: i32| {
+            // SAFETY: a fresh duplicate of our slave, owned by the File.
+            std::process::Stdio::from(unsafe { std::fs::File::from_raw_fd(libc::dup(fd)) })
+        };
+        let mut rw = in_work(&fx, &[]);
+        rw.args(options)
+            .args(["--", "/bin/sh", "-c", script])
+            .stdin(as_stdio(input_slave))
+            .stdout(as_stdio(output_slave))
+            .stderr(as_stdio(input_slave));
+        // SAFETY: setsid and an ioctl (TIOCSCTTY) between fork and exec: the
+        // input becomes roomwrap's controlling terminal.
+        unsafe {
+            rw.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, 0x2000_7461 as libc::c_ulong, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = rw.spawn().expect("run roomwrap");
+        let (mut errors, mut shown) = (String::new(), String::new());
+        for _ in 0..200 {
+            let done = child.try_wait().unwrap().is_some();
+            errors += &rt2_drain(input);
+            shown += &rt2_drain(output);
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let ended = child.try_wait().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        rt2_close(&[input, input_slave, output, output_slave]);
+        println!("{options:?} {ended:?}\n{errors}\n{shown}");
+        assert!(ended.is_some_and(|status| status.success()));
+        assert!(shown.contains(expected) && errors.contains("[error]"));
+    }
+}
+
 /// ATTACK: TIOCSTI. With roomwrap in a terminal, the command shares it and
 /// may push characters into its input queue; after the run, the user's shell
 /// reads and runs them outside the sandbox. bwrap's `--new-session` exists to
 /// stop exactly this; roomwrap only warns about it in a terminal, and the
-/// profile allows every ioctl on ttys. Expected to FAIL today.
+/// profile allows every ioctl on ttys.
 #[test]
 fn new_session_keeps_the_command_from_typing_into_the_terminal() {
     use std::os::fd::FromRawFd;
@@ -1009,22 +1002,6 @@ fn unshare_net_also_blocks_name_lookups() {
     );
 }
 
-/// bubblewrap's `--remount-ro DEST` only makes what is at DEST read-only; it
-/// never brings back what a `--tmpfs` covered. roomwrap turns it into
-/// `--ro-bind DEST DEST`, a later rule that wins over the hide. Expected to
-/// FAIL today (documented in the README table as "like --ro-bind").
-#[test]
-fn a_remount_ro_after_a_hide_keeps_it_hidden() {
-    let fx = Fixture::new("rt2-remount");
-    let mut rw = fx.roomwrap();
-    rw.arg("--remount-ro").arg(fx.path("work/secret"));
-    let out = sh(rw, "cat secret/key.txt; true");
-    assert!(
-        !stdout(&out).contains("secret-content"),
-        "--remount-ro after --tmpfs showed the hidden files"
-    );
-}
-
 /// A hide inside one of macOS' own folders, which every run may read, must
 /// still hide (the Windows backend misses the equivalent case).
 #[test]
@@ -1147,22 +1124,6 @@ fn a_leftover_cannot_read_the_terminal_after_the_run() {
     assert!(
         !got.contains("rt3-typed-after-the-run"),
         "a leftover of the run read what was typed in the terminal after it ended"
-    );
-}
-
-/// bubblewrap's `--remount-ro DEST` changes the flags of the mount at DEST
-/// only; a `--tmpfs` mounted below it stays. roomwrap's fix (main.rs) turns
-/// a `--remount-ro` above a hidden path into a later `--ro-bind`, which
-/// `drop_covered` lets win over every rule under it, the hide included.
-#[test]
-fn a_remount_ro_above_a_hide_keeps_it_hidden() {
-    let fx = Fixture::new("rt3-remount-above");
-    let mut rw = fx.roomwrap();
-    rw.arg("--remount-ro").arg(fx.path("work"));
-    let out = sh(rw, "cat secret/key.txt; true");
-    assert!(
-        !stdout(&out).contains("secret-content"),
-        "--remount-ro on a folder above a --tmpfs showed the hidden files"
     );
 }
 

@@ -118,3 +118,21 @@ pub fn pin(path: &Path) -> Result<(PathBuf, Pinned)> {
     let id = id(&file)?;
     Ok((resolved, Pinned { _file: file, id }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_of_any_length_is_read_whole() {
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let top = temp.join(format!("roomwrap-long-{}", std::process::id()));
+        for depth in [1, 4, 5, 6, 12] {
+            let path = (0..depth).fold(top.clone(), |path, _| path.join("x".repeat(200)));
+            std::fs::create_dir_all(&path).unwrap();
+            let file = open(&path, FILE_READ_ATTRIBUTES, false).unwrap();
+            assert_eq!(final_path(&file).unwrap(), dunce::simplified(&path));
+        }
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+}

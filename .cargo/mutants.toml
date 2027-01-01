@@ -1,0 +1,2 @@
+# Broken, these can stop processes that are not the test's, the machine's own included.
+exclude_re = ["(kill_leftovers|kill_with_group|kill_tree|kill_target|in_run|list_pids|run_mark|ParentWatch|forward)"]

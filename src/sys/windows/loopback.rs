@@ -8,7 +8,7 @@
 //! exempts that container's SID. A container's SID comes from its name, so
 //! runs with the network on use one of a fixed set of names, and
 //! `allow_loopback` exempts all of them once. A run takes a free name, held
-//! by a named mutex for the length of the run; its profile is still made
+//! by a file lock for the length of the run; its profile is still made
 //! fresh at the start and deleted at the end, so TEMP stays private to the
 //! run. With every name taken, the run falls back to a name of its own,
 //! without loopback.
@@ -22,6 +22,7 @@ use windows_sys::Win32::Security::EqualSid;
 use windows_sys::Win32::Security::SID_AND_ATTRIBUTES;
 
 use super::appcontainer::Sid;
+use super::appcontainer::delete_container;
 use super::winutil::format_last_error;
 use crate::Error;
 
@@ -60,7 +61,9 @@ pub(crate) fn take_slot() -> Option<Slot> {
         else {
             continue;
         };
-        if file.try_lock().is_ok() {
+        // A run that was killed leaves its profile. No other run uses it while
+        // the lock is held; one that can't be removed is passed over.
+        if file.try_lock().is_ok() && delete_container(&name).is_ok() {
             return Some(Slot { _lock: file, name });
         }
     }

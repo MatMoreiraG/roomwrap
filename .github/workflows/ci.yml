@@ -70,7 +70,12 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
       - run: cargo clippy --all-targets --target aarch64-apple-darwin -- -D warnings
+      # bubblewrap itself holds the tests it shares with roomwrap to what it does.
+      - run: sudo apt-get install -y bubblewrap && sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo test
+      - run: cargo test --test behavior --test rule_order -- --ignored --skip probe
+        env:
+          ROOMWRAP_ORDER_SAMPLES: 1000
 
   # The real check: build roomwrap.exe and run the end-to-end sandbox tests.
   windows:
@@ -82,7 +87,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -- --nocapture
+      - run: cargo test --no-fail-fast -- --nocapture
+      # The runner is an administrator, and most users are not.
+      - run: .github/scripts/without-admin.ps1
       - run: cargo build --release
       - uses: actions/upload-artifact@v4
         with:
@@ -100,7 +107,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -- --nocapture
+      - run: cargo test --no-fail-fast -- --nocapture
       - name: Sandbox denials (on failure)
         if: failure()
         run: |

@@ -17,6 +17,7 @@ use windows_sys::Win32::Security::Isolation::DeleteAppContainerProfile;
 use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
 use windows_sys::Win32::Security::PSID;
 
+use super::super::fault::step;
 use super::winutil::format_last_error;
 use super::winutil::to_wide;
 use crate::Error;
@@ -137,6 +138,7 @@ impl Sid {
     /// Create the profile of a new app container `name` and return its SID.
     /// A profile already there is someone else's: `Ok(None)`.
     pub(crate) fn new_container(name: &str) -> Result<Option<Self>, Error> {
+        step("make the container").map_err(|e| Error::Setup(e.to_string()))?;
         let wide = to_wide(name);
         let description = to_wide("roomwrap sandbox");
         let mut ptr: PSID = std::ptr::null_mut();
@@ -186,6 +188,7 @@ impl Drop for Sid {
 /// Remove the app container profile `name` and its storage. A profile that
 /// does not exist is not an error.
 pub(crate) fn delete_container(name: &str) -> Result<(), Error> {
+    step("delete the container").map_err(|e| Error::Setup(e.to_string()))?;
     let wide = to_wide(name);
     let hr = unsafe { DeleteAppContainerProfile(wide.as_ptr()) };
     if hr < 0 && hr != HR_NOT_FOUND {

@@ -31,6 +31,8 @@ mod acl;
 mod appcontainer;
 mod carve;
 mod desktop;
+#[cfg(test)]
+mod failing;
 mod loopback;
 mod object;
 mod proc_thread_attr;
@@ -40,7 +42,10 @@ mod winutil;
 use std::ffi::c_void;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
+use super::fault;
 use crate::Access;
 use crate::Command;
 use crate::Desktop;
@@ -302,6 +307,7 @@ fn prepare(
             continue;
         }
         let sid = capability(profile, CapKind::of(*access), path, pins.id(path))?;
+        fault::step("grant").map_err(|e| setup_error("grant", path, e.into()))?;
         let is_dir = path.is_dir();
         let psid = sid.as_ptr();
         unsafe {
@@ -338,27 +344,26 @@ struct Container {
 impl Container {
     fn create(policy: &Policy) -> Result<Self, Error> {
         // With the network on, use a name `allow_loopback` may have exempted.
-        let slot = match policy.network {
+        let mut slot = match policy.network {
             Network::Allow => loopback::take_slot(),
             Network::Deny => None,
         };
         // A profile is only ever used by the run that made it: a name already
         // taken is never reused, and only this run's profile is deleted.
-        for attempt in 0..8u32 {
+        for _ in 0..8 {
+            // Runs on two threads can read the same time.
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or_default();
-            let seed = format!("{}-{nanos}-{attempt}", std::process::id());
+            let seed = format!("{}-{nanos}-{n}", std::process::id());
             let digest = sha2::Sha256::digest(seed.as_bytes());
             let run_id: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+            let slot = slot.take();
             let name = match &slot {
-                Some(slot) => {
-                    // A profile left by a run that was killed: the slot is
-                    // held, so no other run uses it. Start clean.
-                    appcontainer::delete_container(&slot.name)?;
-                    slot.name.clone()
-                }
+                Some(slot) => slot.name.clone(),
                 None => policy.container_name(&run_id),
             };
             if let Some(sid) = Sid::new_container(&name)? {
@@ -450,7 +455,9 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
         .collect();
     let acls = run_acls(&rules, &rule_caps, &held, &pins)?;
 
-    unsafe { acl::allow_null_device(nul.as_ptr()) }.map_err(|e| Error::Setup(format!("{e:#}")))?;
+    if let Err(e) = unsafe { acl::allow_null_device(nul.as_ptr()) } {
+        eprintln!("roomwrap: warning: the command may not be able to use NUL: {e:#}");
+    }
     let mut caps: Vec<*mut c_void> = rule_caps.iter().map(|(_, sid)| sid.as_ptr()).collect();
     caps.push(nul.as_ptr());
     caps.extend(network.iter().map(Sid::as_ptr));
@@ -548,6 +555,43 @@ mod tests {
         assert!(state_under(Path::new(r"C:\Users\me"), state));
         assert!(state_under(Path::new(r"C:\Users\Me\AppData\Local"), state));
         assert!(!state_under(Path::new(r"C:\Users\Me\Documents"), state));
+    }
+
+    #[test]
+    fn a_path_not_there_yet_is_spelled_as_its_parent_is_on_disk() {
+        let temp = dunce::canonicalize(std::env::temp_dir()).unwrap();
+        let shouted = PathBuf::from(temp.to_string_lossy().to_uppercase());
+        assert_eq!(
+            on_disk(&shouted.join("roomwrap-No")),
+            temp.join("roomwrap-No")
+        );
+    }
+
+    #[test]
+    fn roomwraps_state_is_hidden_under_any_rule_that_reaches_it() {
+        let state = state_dir();
+        std::fs::create_dir_all(&state).unwrap();
+        let state = dunce::canonicalize(state).unwrap();
+        let above = state.parent().unwrap();
+        let rules = |policy: Policy| resolve_rules(&policy).unwrap().0;
+        for policy in [Policy::new().bind(above), Policy::new().ro_bind(above)] {
+            assert_eq!(access_at(&rules(policy), &state), Some(Access::Hidden));
+        }
+        let elsewhere = rules(Policy::new().ro_bind(std::env::temp_dir()));
+        assert_eq!(access_at(&elsewhere, &state), None);
+        // Hidden already, so it takes no rule of its own.
+        assert_eq!(rules(Policy::new().hide(above)).len(), 1);
+    }
+
+    #[test]
+    fn network_paths_and_roomwraps_state_take_no_rule() {
+        let refused = |path: &str| refuse_unreachable(Path::new("x"), Path::new(path)).is_err();
+        assert!(refused(r"\\server\share\folder"));
+        assert!(refused(r"\\?\UNC\server\share"));
+        assert!(refused(r"\\?\unc\server\share"));
+        assert!(!refused(r"\\?\C:\folder"));
+        assert!(!refused(r"C:\folder"));
+        assert!(refused(&state_dir().join("carves").to_string_lossy()));
     }
 
     #[test]

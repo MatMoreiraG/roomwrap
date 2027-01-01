@@ -31,7 +31,7 @@ pub enum Network {
 /// Which desktop the sandboxed command's windows go to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Desktop {
-    /// A window station and desktop of its own, made for the run: the
+    /// A desktop of its own, made for the run and off your screen: the
     /// command can't see or message your windows, read or set your
     /// clipboard, or show you a window. Like a bubblewrap sandbox without
     /// the X11 or Wayland socket bound.
@@ -472,7 +472,12 @@ pub(crate) fn capability_name(profile: &str, kind: CapKind, key: &str) -> String
 }
 
 #[cfg(test)]
+#[path = "../tests/common/mounts.rs"]
+mod mounts;
+
+#[cfg(test)]
 mod tests {
+    use super::mounts::Step;
     use super::*;
 
     #[test]
@@ -555,70 +560,54 @@ mod tests {
         );
     }
 
-    /// What bubblewrap does, step by step: every folder shows the mount put
-    /// over it last, and a remount changes only the folders that still show
-    /// the mount at its path. Every sequence of up to four options over
-    /// three nested folders and one beside them must give the same access.
+    /// Every sequence of up to four options over three nested folders and one
+    /// beside them gives what bubblewrap's mounts would.
     #[test]
     fn every_order_of_rules_gives_what_the_mounts_would() {
-        const PATHS: [&str; 4] = ["/w", "/w/a", "/w/a/b", "/w/c"];
-        const STEPS: [Option<Access>; 4] = [
-            Some(Access::ReadWrite),
-            Some(Access::ReadOnly),
-            Some(Access::Hidden),
-            None, // --remount-ro
-        ];
+        const FOLDERS: [&str; 4] = ["/w", "/w/a", "/w/a/b", "/w/c"];
         let covers = |root: &Path, path: &Path| path.starts_with(root);
-        let choices = PATHS.len() * STEPS.len();
+        let choices = 4 * FOLDERS.len();
         for len in 1..=4u32 {
             for code in 0..choices.pow(len) {
-                let steps: Vec<(&str, Option<Access>)> = (0..len)
-                    .map(|i| code / choices.pow(i) % choices)
-                    .map(|c| (PATHS[c / STEPS.len()], STEPS[c % STEPS.len()]))
+                let steps: Vec<Step> = (0..len)
+                    .map(|i| Step::nth(code / choices.pow(i), FOLDERS.len()))
                     .collect();
-                // Each folder's mount (the step that made it) and access.
-                let mut mounts: [Option<(usize, Access)>; 4] = [None; 4];
-                let mut refused = false;
                 let mut rules = Vec::new();
                 let mut remounts = Vec::new();
-                for (step, (path, access)) in steps.iter().enumerate() {
-                    let top = mounts[PATHS.iter().position(|p| p == path).unwrap()];
-                    refused |= access.is_none() && top.is_none();
-                    for (mount, at) in mounts.iter_mut().zip(PATHS) {
-                        if !Path::new(at).starts_with(path) {
+                for step in &steps {
+                    let (at, access) = match *step {
+                        Step::Bind(at) => (at, Access::ReadWrite),
+                        Step::RoBind(at) => (at, Access::ReadOnly),
+                        Step::Tmpfs(at) => (at, Access::Hidden),
+                        Step::RemountRo(at) => {
+                            remounts.push((rules.len(), PathBuf::from(FOLDERS[at])));
                             continue;
                         }
-                        match (access, &mut *mount) {
-                            (Some(access), _) => *mount = Some((step, *access)),
-                            (None, Some((id, access)))
-                                if Some(*id) == top.map(|t| t.0)
-                                    && *access == Access::ReadWrite =>
-                            {
-                                *access = Access::ReadOnly;
-                            }
-                            _ => {}
-                        }
-                    }
-                    match access {
-                        Some(access) => rules.push((PathBuf::from(path), *access)),
-                        None => remounts.push((rules.len(), PathBuf::from(path))),
-                    }
+                    };
+                    rules.push((PathBuf::from(FOLDERS[at]), access));
                 }
-                let out = apply_remounts(rules, remounts, covers);
-                assert_eq!(out.is_err(), refused, "{steps:?}");
-                let Ok(out) = out else { continue };
-                let out = drop_covered(out, covers);
-                for (mount, at) in mounts.iter().zip(PATHS) {
-                    let deepest = out
+                let given = apply_remounts(rules, remounts, covers).ok().map(|rules| {
+                    let rules = drop_covered(rules, covers);
+                    FOLDERS
                         .iter()
-                        .filter(|(root, _)| covers(root, Path::new(at)))
-                        .max_by_key(|(root, _)| root.components().count());
-                    assert_eq!(
-                        deepest.map(|(_, access)| *access),
-                        mount.map(|(_, access)| access),
-                        "{at} after {steps:?}"
-                    );
-                }
+                        .map(|folder| {
+                            let deepest = rules
+                                .iter()
+                                .filter(|(root, _)| covers(root, Path::new(folder)))
+                                .max_by_key(|(root, _)| root.components().count());
+                            match deepest {
+                                Some((_, Access::ReadWrite)) => 'w',
+                                Some((_, Access::ReadOnly)) => 'r',
+                                Some((_, Access::Hidden)) | None => '-',
+                            }
+                        })
+                        .collect::<Vec<char>>()
+                });
+                assert_eq!(
+                    given,
+                    mounts::shown(&FOLDERS, &steps, &mut true),
+                    "{steps:?}"
+                );
             }
         }
     }
@@ -664,8 +653,42 @@ mod tests {
     }
 
     #[test]
+    fn each_setting_leaves_the_others_as_they_were() {
+        let policy = Policy::new()
+            .profile("p")
+            .bind("a")
+            .network(Network::Deny)
+            .remount_ro("a")
+            .desktop(Desktop::Shared)
+            .new_session(true)
+            .hide("b");
+        let expected = Policy {
+            profile: "p".into(),
+            rules: vec![
+                Rule {
+                    path: "a".into(),
+                    access: Access::ReadWrite,
+                },
+                Rule {
+                    path: "b".into(),
+                    access: Access::Hidden,
+                },
+            ],
+            remounts: vec![(1, "a".into())],
+            network: Network::Deny,
+            desktop: Desktop::Shared,
+            new_session: true,
+        };
+        assert_eq!(policy, expected);
+        let command = Command::new("x").env("A", "1").env_remove("B");
+        assert!(command.unsets("B") && !command.unsets("A"));
+    }
+
+    #[test]
     fn profile_names_are_validated() {
         assert!(Policy::new().validate().is_ok());
+        let longest = Policy::new().profile("x".repeat(MAX_PROFILE_LEN));
+        assert!(longest.validate().is_ok());
         assert!(Policy::new().profile("roomia.agent-1").validate().is_ok());
         assert!(Policy::new().profile("").validate().is_err());
         assert!(Policy::new().profile("a b").validate().is_err());

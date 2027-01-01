@@ -82,7 +82,7 @@ roomwrap options:
 
 roomwrap exits with COMMAND's exit code, or 125 when it fails itself.";
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Action {
     Help,
     Version,
@@ -124,6 +124,7 @@ fn fallback(flag: &str) -> Option<(usize, Fallback)> {
         "--perms" | "--size" => (1, Warn("only applies to files roomwrap would create")),
         "--cap-add" => (1, Refuse("the sandbox holds no privileges to add")),
         "--uid" | "--gid" => (1, Refuse("no user namespace to map IDs in here")),
+        "--lock-file" => (1, Refuse("roomwrap takes no lock on files")),
         "--seccomp" | "--add-seccomp-fd" => (1, Refuse("no seccomp filter here")),
         "--dir" | "--chmod" | "--symlink" => (
             if flag == "--dir" { 1 } else { 2 },
@@ -138,7 +139,7 @@ fn fallback(flag: &str) -> Option<(usize, Fallback)> {
         }
         "--overlay-src" | "--tmp-overlay" => (1, Refuse("no overlay mounts here")),
         "--ro-overlay" => (1, Refuse("no overlay mounts here")),
-        "--overlay" => (2, Refuse("no overlay mounts here")),
+        "--overlay" => (3, Refuse("no overlay mounts here")),
         _ => return None,
     })
 }
@@ -439,6 +440,23 @@ mod tests {
     }
 
     #[test]
+    fn source_and_destination_may_be_two_names_of_one_path() {
+        let dir = std::env::temp_dir().display().to_string();
+        let same = format!("{dir}/.");
+        let parsed = action(&["--bind", &same, &dir, "c"]);
+        assert_eq!(
+            parsed,
+            Action::Run(Policy::new().bind(&same), Command::new("c"))
+        );
+        let exe = std::env::current_exe().unwrap().display().to_string();
+        for (src, dest) in [(&dir, &exe), (&"no-such-a".into(), &"no-such-b".into())] {
+            assert!(parse(args(&["--bind", src, dest, "c"])).is_err());
+        }
+        assert_eq!(lexical_key("/"), "/");
+        assert_eq!(lexical_key("/a//"), "/a");
+    }
+
+    #[test]
     fn try_variants_skip_missing_sources() {
         let missing = r"Z:\roomwrap-does-not-exist\x";
         assert_eq!(
@@ -494,27 +512,156 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unsupported_bwrap_options_warn_or_refuse() {
-        let (parsed, warnings) = parse(args(&[
-            "--unshare-user",
-            "--unshare-pid",
-            "--proc",
-            "/proc",
-            "--cap-drop",
-            "ALL",
-            "c",
-        ]))
-        .unwrap();
-        assert_eq!(parsed, Action::Run(Policy::new(), Command::new("c")));
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
-        assert!(warnings[0].starts_with("--unshare-pid ignored"));
-        assert!(warnings[1].starts_with("--proc ignored"));
+    /// The options in the README's tables, by what their table says of
+    /// them: each row's first cell, up to the next heading or table.
+    fn documented(after: &str) -> Vec<Vec<&'static str>> {
+        let readme = include_str!("../README.md");
+        let table = readme
+            .split_once(after)
+            .unwrap_or_else(|| panic!("{after}"));
+        table
+            .1
+            .lines()
+            .skip_while(|line| !line.starts_with("|---"))
+            .skip(1)
+            .take_while(|line| line.starts_with('|'))
+            .map(|row| {
+                let cell = row.split('|').nth(1).unwrap();
+                cell.split('`').skip(1).step_by(2).collect()
+            })
+            .collect()
+    }
 
-        let err = parse(args(&["--symlink", "a", "b", "c"])).unwrap_err();
-        assert!(err.starts_with("--symlink is not supported"), "{err}");
-        let err = parse(args(&["--seccomp", "3", "c"])).unwrap_err();
-        assert!(err.starts_with("--seccomp is not supported"), "{err}");
+    /// `flag` with the number of values the parser takes, then a command.
+    fn with_values(flag: &str) -> Vec<&str> {
+        let flag = flag.split(' ').next().unwrap();
+        let values = fallback(flag).map_or(0, |(values, _)| values);
+        let mut line = vec![flag];
+        line.extend(std::iter::repeat_n("x", values));
+        line.push("c");
+        line
+    }
+
+    #[test]
+    fn every_option_does_what_the_readme_says_of_it() {
+        let plain = Action::Run(Policy::new(), Command::new("c"));
+        let accepted = documented("so existing command lines keep working");
+        assert_eq!(accepted.len(), 3);
+        for (row, flags) in accepted.iter().enumerate() {
+            for flag in flags {
+                let (parsed, warnings) = parse(args(&with_values(flag))).unwrap();
+                assert_eq!(parsed, plain, "{flag}");
+                assert_eq!(warnings.len(), usize::from(row == 2), "{flag}");
+                assert!(warnings.iter().all(|w| w.starts_with(&format!("{flag} "))));
+            }
+        }
+        let refused = documented("These are refused").concat();
+        for flag in &refused {
+            let error = parse(args(&with_values(flag))).unwrap_err();
+            assert!(
+                error.starts_with(&format!("{flag} is not supported")),
+                "{error}"
+            );
+        }
+        let policy =
+            |change: fn(Policy) -> Policy| Action::Run(change(Policy::new()), Command::new("c"));
+        let command = |command| Action::Run(Policy::new(), command);
+        // One line for each option that does something.
+        let doing: Vec<(&[&str], Action)> = vec![
+            (&["--bind", ".", "."], policy(|p| p.bind("."))),
+            (&["--dev-bind", ".", "."], policy(|p| p.bind("."))),
+            (&["--ro-bind", ".", "."], policy(|p| p.ro_bind("."))),
+            (&["--bind-try", ".", "."], policy(|p| p.bind("."))),
+            (&["--dev-bind-try", ".", "."], policy(|p| p.bind("."))),
+            (&["--ro-bind-try", ".", "."], policy(|p| p.ro_bind("."))),
+            (&["--remount-ro", "x"], policy(|p| p.remount_ro("x"))),
+            (&["--tmpfs", "x"], policy(|p| p.hide("x"))),
+            (&["--hide", "x"], policy(|p| p.hide("x"))),
+            (&["--unshare-net"], policy(|p| p.network(Network::Deny))),
+            (&["--unshare-all"], policy(|p| p.network(Network::Deny))),
+            (&["--share-net"], plain.clone()),
+            (
+                &["--chdir", "x"],
+                command(Command::new("c").current_dir("x")),
+            ),
+            (
+                &["--setenv", "x", "y"],
+                command(Command::new("c").env("x", "y")),
+            ),
+            (
+                &["--unsetenv", "x"],
+                command(Command::new("c").env_remove("x")),
+            ),
+            (&["--clearenv"], command(Command::new("c").env_clear())),
+            (&["--new-session"], policy(|p| p.new_session(true))),
+            (&["--share-desktop"], policy(|p| p.desktop(Desktop::Shared))),
+            (&["--profile", "x"], policy(|p| p.profile("x"))),
+        ];
+        for (line, action) in &doing {
+            let (parsed, warnings) = parse(args(&[*line, &["c"]].concat())).unwrap();
+            assert_eq!((parsed, warnings), (action.clone(), vec![]), "{line:?}");
+        }
+        let mut described = documented("These bubblewrap options do something").concat();
+        described.extend(documented("And these are roomwrap's own").concat());
+        for flag in described.iter().map(|flag| flag.split(' ').next().unwrap()) {
+            // These take no command and have tests of their own.
+            assert!(
+                doing.iter().any(|(line, _)| line[0] == flag)
+                    || ["--revoke", "--allow-loopback", "--disallow-loopback"].contains(&flag),
+                "{flag} has no line above"
+            );
+        }
+        for (line, _) in &doing {
+            assert!(
+                described
+                    .iter()
+                    .any(|flag| flag.split(' ').next() == Some(line[0])),
+                "{} is not in the README",
+                line[0]
+            );
+        }
+    }
+
+    /// Every option bubblewrap lists is known here, with as many values, so
+    /// none of its values can be taken for the command.
+    #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs bubblewrap")]
+    fn every_option_bubblewrap_has_is_known() {
+        let Ok(help) = std::process::Command::new("bwrap").arg("--help").output() else {
+            eprintln!("no bubblewrap here; skipping");
+            return;
+        };
+        let help = String::from_utf8_lossy(&help.stdout).into_owned();
+        let mut seen = 0;
+        for line in help.lines() {
+            let mut words = line.split_whitespace();
+            let Some(flag) = words.next().filter(|word| word.starts_with("--")) else {
+                continue;
+            };
+            if flag == "--help" || flag == "--version" {
+                continue;
+            }
+            seen += 1;
+            // Values are in capitals right after the name; the rest describes.
+            let values = words
+                .take_while(|w| {
+                    w.len() > 1 && w.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+                })
+                .count();
+            let mut full = vec![flag.to_string()];
+            full.extend(std::iter::repeat_n(".".to_string(), values));
+            let short = full[..values].to_vec();
+            full.push("c".into());
+            match parse(full) {
+                Ok((Action::Run(_, command), _)) => assert_eq!(command.argv(), ["c"], "{flag}"),
+                Ok(other) => panic!("{flag}: {other:?}"),
+                Err(e) => assert!(e.starts_with(&format!("{flag} is not supported")), "{e}"),
+            }
+            if values > 0 {
+                assert_eq!(parse(short).unwrap_err(), format!("{flag} needs a value"));
+            }
+        }
+        assert!(seen > 50, "{seen} options in bwrap --help");
     }
 
     #[test]

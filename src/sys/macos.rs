@@ -38,6 +38,7 @@ use crate::Command;
 use crate::Error;
 use crate::ExitCode;
 use crate::Policy;
+use crate::sys::fault::step;
 use crate::sys::seatbelt;
 
 /// The terminal file descriptor `fd` is on, if any.
@@ -286,7 +287,8 @@ fn in_run(pid: libc::pid_t, mark: &[(CString, bool)]) -> bool {
 /// pattern over 64 of them sets this run apart from every other run.
 fn run_mark() -> Result<seatbelt::RunMark, Error> {
     let dir = Path::new("/usr/bin");
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+    let mut files: Vec<PathBuf> = step("mark the run")
+        .and_then(|()| std::fs::read_dir(dir))
         .map_err(|e| Error::Setup(format!("{}: {e}", dir.display())))?
         .filter_map(|entry| entry.ok())
         .filter(|entry| {
@@ -442,6 +444,7 @@ fn kill_tree(pid: libc::pid_t, my_session: libc::pid_t, depth: usize) {
 
 /// Waits for `pid` to end, leaving it to be reaped later.
 fn wait_unreaped(pid: libc::pid_t) -> io::Result<()> {
+    step("wait for the command")?;
     loop {
         // SAFETY: waitid fills our own siginfo.
         let r = unsafe {
@@ -615,7 +618,8 @@ struct RunTemp(PathBuf);
 impl RunTemp {
     fn create() -> Result<Self, Error> {
         use std::os::unix::fs::DirBuilderExt;
-        let base = std::fs::canonicalize(std::env::temp_dir())
+        let base = step("make the temp folder")
+            .and_then(|()| std::fs::canonicalize(std::env::temp_dir()))
             .map_err(|e| Error::Setup(format!("temp folder: {e}")))?;
         let pid = std::process::id();
         for attempt in 0..100u32 {
@@ -640,7 +644,9 @@ impl Drop for RunTemp {
     // std's remove_dir_all never follows a symlink, the folder itself
     // included, and the profile keeps the command from replacing the folder.
     fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_dir_all(&self.0)
+        let removed =
+            step("remove the temp folder").and_then(|()| std::fs::remove_dir_all(&self.0));
+        if let Err(e) = removed
             && e.kind() != io::ErrorKind::NotFound
         {
             eprintln!(
@@ -748,6 +754,7 @@ impl ParentWatch {
     /// run can stop, when the watch can't be set up; kills the command at
     /// once when the parent is already gone.
     fn start(parent: libc::pid_t, target: i32) -> io::Result<Option<Self>> {
+        step("watch the parent")?;
         // Started by launchd, or already orphaned when the run began:
         // nothing to wait for.
         if parent <= 1 {
@@ -1000,7 +1007,9 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
     let fds_ptr = fds.as_mut_ptr() as usize;
     let fds_bytes = (fds.capacity() * std::mem::size_of::<libc::proc_fdinfo>()) as libc::c_int;
     let cwd = match &command.cwd {
-        Some(dir) => dir.clone(),
+        Some(dir) => std::fs::metadata(dir)
+            .map(|_| dir.clone())
+            .map_err(|e| Error::InvalidPolicy(format!("--chdir {}: {e}", dir.display())))?,
         None => {
             std::env::current_dir().map_err(|e| Error::Setup(format!("the current folder: {e}")))?
         }
@@ -1056,7 +1065,7 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
         });
     }
 
-    let spawned = child.spawn();
+    let spawned = step("start the command").and_then(|()| child.spawn());
     // The command's ends of the relays, closed here.
     drop(child);
     let mut process = match spawned {
@@ -1100,7 +1109,7 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
     kill_leftovers(&mark, own_group.then_some(pid));
     drop(watch);
     drop(registered);
-    let status = process.wait();
+    let status = step("reap the command").and_then(|()| process.wait());
     drop(temp);
     let status = status.map_err(|e| Error::Spawn(format!("waiting for the command: {e}")))?;
     let code = match (status.code(), status.signal()) {
@@ -1125,3 +1134,7 @@ pub(crate) fn allow_loopback() -> Result<(), Error> {
 pub(crate) fn disallow_loopback() -> Result<(), Error> {
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "macos_failing.rs"]
+mod failing;

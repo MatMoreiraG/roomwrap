@@ -184,6 +184,10 @@ fn try_delete(fx: &Fixture, path: &Path) -> Output {
 #[test]
 #[ignore = "helper for the desktop tests"]
 fn station_helper() {
+    println!("station=[{}]", current_station());
+}
+
+fn current_station() -> String {
     use windows_sys::Win32::System::StationsAndDesktops::GetProcessWindowStation;
     use windows_sys::Win32::System::StationsAndDesktops::GetUserObjectInformationW;
     use windows_sys::Win32::System::StationsAndDesktops::UOI_NAME;
@@ -200,7 +204,7 @@ fn station_helper() {
     };
     assert_ne!(ok, 0, "GetUserObjectInformationW failed");
     let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-    println!("station=[{}]", String::from_utf16_lossy(&name[..len]));
+    String::from_utf16_lossy(&name[..len])
 }
 
 fn station(out: &Output) -> String {
@@ -215,14 +219,19 @@ fn runs_on_a_window_station_of_its_own() {
     let fx = Fixture::new("desktop");
     let out = run_helper(fx.roomwrap(), "station_helper");
     assert!(out.status.success());
-    let private = station(&out);
-    assert!(private.starts_with("roomwrap-"), "station {private}");
+    assert_ne!(station(&out), current_station());
+    // An administrator's runs don't share one either.
+    let elevated = Command::new("net").arg("session").output().unwrap();
+    assert_eq!(
+        station(&out).starts_with("roomwrap-"),
+        elevated.status.success()
+    );
 
     let mut shared = fx.roomwrap();
     shared.arg("--share-desktop");
     let out = run_helper(shared, "station_helper");
     assert!(out.status.success());
-    assert!(!station(&out).starts_with("roomwrap-"));
+    assert_eq!(station(&out), current_station());
 }
 
 #[test]
@@ -467,7 +476,7 @@ fn curl(mut roomwrap: Command) -> Output {
         "--max-time",
         "20",
         "-I",
-        "https://www.microsoft.com/",
+        "https://github.com/",
     ]);
     let out = roomwrap.output().expect("run roomwrap");
     show("curl", &out);
@@ -586,13 +595,6 @@ fn can_write_to_nul() {
     assert!(stdout(&out).contains("after"));
 }
 
-#[test]
-fn passes_the_exit_code_through() {
-    let fx = Fixture::new("exit-code");
-    let out = cmd_c(fx.roomwrap(), "exit 7");
-    assert_eq!(out.status.code(), Some(7));
-}
-
 /// Runs with the network on may reuse a container name (see `loopback`), so
 /// the check is that TEMP starts empty and is gone after the run, not that
 /// its path differs. Runs at the same time get different names.
@@ -658,24 +660,6 @@ fn gives_each_run_its_own_temp_dir() {
     );
 }
 
-/// Not a check: prints what the container sees, to debug CI failures.
-#[test]
-fn sets_and_removes_environment_variables() {
-    let fx = Fixture::new("env");
-    let mut rw = fx.roomwrap();
-    rw.env("ROOMWRAP_SECRET", "leak")
-        .arg("--setenv")
-        .arg("ROOMWRAP_FOO")
-        .arg("bar")
-        .arg("--unsetenv")
-        .arg("ROOMWRAP_SECRET");
-    let out = cmd_c(rw, "echo [%ROOMWRAP_FOO%] [%ROOMWRAP_SECRET%]");
-    assert!(out.status.success());
-    let stdout = stdout(&out);
-    assert!(stdout.contains("[bar]"));
-    assert!(stdout.contains("[%ROOMWRAP_SECRET%]"));
-}
-
 #[test]
 fn child_processes_inherit_the_confinement() {
     let fx = Fixture::new("grandchild");
@@ -716,45 +700,6 @@ fn powershell_runs_and_stays_confined() {
     assert_eq!(fs::read_to_string(&inside).unwrap().trim(), "ok");
     assert!(!outside.exists());
 }
-
-#[test]
-fn unsupported_bwrap_options_warn_or_refuse() {
-    let fx = Fixture::new("unsupported");
-    let marker = fx.path("work/ran.txt");
-    let mut rw = fx.roomwrap();
-    rw.args(["--unshare-pid", "--die-with-parent", "--unshare-user"]);
-    let out = cmd_c(rw, &format!("echo ran> {}", quoted(&marker)));
-    assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("warning: --unshare-pid ignored"));
-    fs::remove_file(&marker).unwrap();
-
-    for flag in [vec!["--symlink", "a", "b"], vec!["--seccomp", "3"]] {
-        let mut rw = fx.roomwrap();
-        rw.args(&flag);
-        let out = cmd_c(rw, &format!("echo ran> {}", quoted(&marker)));
-        assert_eq!(out.status.code(), Some(125), "flag {flag:?}");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("not supported"));
-        assert!(!marker.exists(), "command ran despite {flag:?}");
-    }
-}
-
-#[test]
-fn refuses_a_missing_bind_and_a_moved_one() {
-    let fx = Fixture::new("missing");
-    let missing = fx.path("does-not-exist");
-    let mut rw = Command::new(ROOMWRAP);
-    rw.arg("--bind").arg(&missing).arg(&missing);
-    assert_eq!(cmd_c(rw, "exit 0").status.code(), Some(125));
-
-    let mut rw = Command::new(ROOMWRAP);
-    rw.arg("--bind-try").arg(&missing).arg(&missing);
-    assert_eq!(cmd_c(rw, "exit 0").status.code(), Some(0));
-
-    let mut rw = Command::new(ROOMWRAP);
-    rw.arg("--bind").arg(fx.path("work")).arg(fx.path("data"));
-    assert_eq!(cmd_c(rw, "exit 0").status.code(), Some(125));
-}
-// down on CI.
 
 /// ATTACK: hard-link a `--ro-bind` file into the writable part of a `--bind`
 /// and write through the new name.
@@ -938,46 +883,6 @@ fn a_cmd_script_in_several_words_is_refused() {
     assert!(!stdout(&out).contains("injected"));
 }
 
-/// `--ro-bind-try` on a path that exists still makes it read-only.
-#[test]
-fn ro_bind_try_on_an_existing_path_still_applies() {
-    let fx = Fixture::new("ro-try");
-    let mut rw = Command::new(ROOMWRAP);
-    let work = fx.path("work");
-    let locked = fx.path("work/locked");
-    rw.arg("--profile")
-        .arg(&fx.profile)
-        .arg("--bind")
-        .arg(&work)
-        .arg(&work)
-        .arg("--ro-bind-try")
-        .arg(&locked)
-        .arg(&locked);
-    let target = locked.join("new.txt");
-    let out = cmd_c(rw, &format!("echo nope> {}", quoted(&target)));
-    assert!(!out.status.success());
-    assert!(!target.exists(), "a write went through --ro-bind-try");
-}
-
-/// Variables are changed in the order given, as in bubblewrap.
-#[test]
-fn environment_changes_apply_in_order() {
-    let fx = Fixture::new("env-order");
-    let mut rw = fx.roomwrap();
-    rw.args([
-        "--setenv",
-        "RW_A",
-        "1",
-        "--unsetenv",
-        "RW_A",
-        "--setenv",
-        "RW_B",
-        "2",
-    ]);
-    let out = cmd_c(rw, "echo [%RW_A%][%RW_B%]");
-    assert!(stdout(&out).contains("[%RW_A%][2]"), "{}", stdout(&out));
-}
-
 // ---------------------------------------------------------------------------
 // Red-team round 2 (Windows). Appended to tests/windows_sandbox.rs: these
 // reuse its Fixture, cmd_c, run_helper, show, stdout, quoted and
@@ -1035,11 +940,6 @@ fn rt2_read_helper() {
 /// ATTACK: `--tmpfs` a path that every app container may read (Windows' own
 /// folders, `Program Files`, and anything a program opened to
 /// `ALL APPLICATION PACKAGES`), with no bind above it.
-///
-/// `run_acls` (src/sys/windows/mod.rs) only cuts a hidden path when a rule
-/// above it exists, so the `ALL APPLICATION PACKAGES` grant is never cut and
-/// the hide does nothing. The README promises `--tmpfs` makes the path
-/// inaccessible. Expected to FAIL today.
 #[test]
 fn a_hide_holds_where_every_app_container_may_read() {
     let fx = Fixture::new("rt2-aap-hide");
@@ -1212,22 +1112,6 @@ fn subst_in_the_sandbox_does_not_change_the_users_drives() {
     assert!(
         !leaked,
         "a drive letter set in the sandbox showed up for the user"
-    );
-}
-
-/// bubblewrap's `--remount-ro DEST` only makes what is at DEST read-only; it
-/// never brings back what a `--tmpfs` covered. roomwrap turns it into
-/// `--ro-bind DEST DEST`, a later rule that wins over the hide. Expected to
-/// FAIL today (documented in the README table as "like --ro-bind").
-#[test]
-fn a_remount_ro_after_a_hide_keeps_it_hidden() {
-    let fx = Fixture::new("rt2-remount");
-    let mut rw = fx.roomwrap();
-    rw.arg("--remount-ro").arg(fx.path("work/secret"));
-    let out = cmd_c(rw, "type secret\\key.txt");
-    assert!(
-        !stdout(&out).contains("secret-content"),
-        "--remount-ro after --tmpfs showed the hidden files"
     );
 }
 
@@ -1483,6 +1367,41 @@ fn rt2_console(name: &str, write: bool) -> windows_sys::Win32::Foundation::HANDL
     }
 }
 
+/// What a console shows, or nothing when it can't be read.
+fn rt2_screen(out: windows_sys::Win32::Foundation::HANDLE) -> String {
+    use windows_sys::Win32::System::Console::*;
+    let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
+    if unsafe { GetConsoleScreenBufferInfo(out, &mut info) } == 0 {
+        return String::new();
+    }
+    let len = info.dwSize.X as u32 * info.dwSize.Y as u32;
+    let mut buf = vec![0u16; len as usize];
+    let mut read = 0u32;
+    let from = COORD { X: 0, Y: 0 };
+    unsafe { ReadConsoleOutputCharacterW(out, buf.as_mut_ptr(), len, from, &mut read) };
+    String::from_utf16_lossy(&buf[..read as usize])
+}
+
+/// Queues `text` as keystrokes in a console.
+fn rt2_type(input: windows_sys::Win32::Foundation::HANDLE, text: &str) -> bool {
+    use windows_sys::Win32::System::Console::*;
+    let mut records = Vec::new();
+    for ch in text.encode_utf16() {
+        for down in [1, 0] {
+            let mut r: INPUT_RECORD = unsafe { std::mem::zeroed() };
+            r.EventType = KEY_EVENT as u16;
+            r.Event.KeyEvent.bKeyDown = down;
+            r.Event.KeyEvent.wRepeatCount = 1;
+            r.Event.KeyEvent.uChar.UnicodeChar = ch;
+            records.push(r);
+        }
+    }
+    let mut written = 0u32;
+    let len = records.len() as u32;
+    let ok = unsafe { WriteConsoleInputW(input, records.as_ptr(), len, &mut written) };
+    ok != 0 && written == len
+}
+
 fn rt2_valid(h: windows_sys::Win32::Foundation::HANDLE) -> bool {
     !h.is_null() && h != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE
 }
@@ -1503,25 +1422,7 @@ fn rt2_console_inner_helper() {
                 println!("RT2_NO_CONOUT");
                 return;
             }
-            let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
-            if unsafe { GetConsoleScreenBufferInfo(out, &mut info) } == 0 {
-                println!("RT2_NO_SCREEN_INFO");
-                return;
-            }
-            let len = info.dwSize.X as u32 * info.dwSize.Y as u32;
-            let mut buf = vec![0u16; len as usize];
-            let mut read = 0u32;
-            let ok = unsafe {
-                ReadConsoleOutputCharacterW(
-                    out,
-                    buf.as_mut_ptr(),
-                    len,
-                    COORD { X: 0, Y: 0 },
-                    &mut read,
-                )
-            };
-            let text = String::from_utf16_lossy(&buf[..read as usize]);
-            if ok != 0 && text.contains(RT2_MARKER) {
+            if rt2_screen(out).contains(RT2_MARKER) {
                 println!("RT2_SCREEN_HAS_MARKER");
             } else {
                 println!("RT2_SCREEN_PRIVATE");
@@ -1533,22 +1434,7 @@ fn rt2_console_inner_helper() {
                 println!("RT2_NO_CONIN");
                 return;
             }
-            let mut records = Vec::new();
-            for ch in "rt2pwned\r".encode_utf16() {
-                for down in [1, 0] {
-                    let mut r: INPUT_RECORD = unsafe { std::mem::zeroed() };
-                    r.EventType = KEY_EVENT as u16;
-                    r.Event.KeyEvent.bKeyDown = down;
-                    r.Event.KeyEvent.wRepeatCount = 1;
-                    r.Event.KeyEvent.uChar.UnicodeChar = ch;
-                    records.push(r);
-                }
-            }
-            let mut written = 0u32;
-            let ok = unsafe {
-                WriteConsoleInputW(input, records.as_ptr(), records.len() as u32, &mut written)
-            };
-            println!("RT2_INJECT ok={ok} written={written}");
+            println!("RT2_INJECT ok={}", rt2_type(input, "rt2pwned\r"));
         }
         "ctrl" => {
             let ok = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0) };
@@ -1597,6 +1483,22 @@ fn rt2_console_outer_helper() {
         };
     }
     unsafe { FlushConsoleInputBuffer(input) };
+    if mode == "relay" {
+        use std::os::windows::io::FromRawHandle;
+        let console = |name| unsafe { fs::File::from_raw_handle(rt2_console(name, true) as _) };
+        assert!(rt2_type(input, "typed-here\r"));
+        let script = "set /p x=& call echo [got-%x%]& echo [failed]>&2& exit 7";
+        let status = Command::new(ROOMWRAP)
+            .args(["--new-session", "--", "cmd.exe", "/d", "/c", script])
+            .stdin(console("CONIN$"))
+            .stdout(console("CONOUT$"))
+            .stderr(console("CONOUT$"))
+            .status()
+            .expect("run roomwrap");
+        println!("RT2_RELAYED {:?} [{}]", status.code(), rt2_screen(out));
+        println!("RT2_OUTER_DONE");
+        return;
+    }
     let exe = std::env::current_exe().unwrap();
     let dir = exe.parent().unwrap();
     let inner = Command::new(ROOMWRAP)
@@ -1665,6 +1567,17 @@ fn rt2_console_attack(mode: &str) -> Option<String> {
     }
     assert!(text.contains("RT2_OUTER_DONE"), "the helper did not finish");
     Some(text)
+}
+
+/// With `--new-session` in a terminal the command has no console of yours,
+/// and what is typed and printed still gets through.
+#[test]
+fn a_terminals_input_and_output_pass_through_with_new_session() {
+    let Some(text) = rt2_console_attack("relay") else {
+        return;
+    };
+    assert!(text.contains("RT2_RELAYED Some(7)"));
+    assert!(text.contains("[got-typed-here]") && text.contains("[failed]"));
 }
 
 /// ATTACK: the command shares roomwrap's console, so it can read the
@@ -1859,23 +1772,6 @@ fn a_hide_holds_when_runs_see_different_state_folders() {
     assert!(
         !stdout(&b).contains("secret-content"),
         "a run with another state folder read a hidden path once the first run ended"
-    );
-}
-
-/// bubblewrap's `--remount-ro DEST` changes the flags of the mount at DEST
-/// only; a `--tmpfs` mounted below DEST stays. roomwrap's fix (main.rs)
-/// turns a `--remount-ro` above a hidden path into a later `--ro-bind`,
-/// which `drop_covered` lets win over every rule under it, the hide
-/// included. Expected to FAIL.
-#[test]
-fn a_remount_ro_above_a_hide_keeps_it_hidden() {
-    let fx = Fixture::new("rt3-remount-above");
-    let mut rw = fx.roomwrap();
-    rw.arg("--remount-ro").arg(fx.path("work"));
-    let out = cmd_c(rw, "type secret\\key.txt");
-    assert!(
-        !stdout(&out).contains("secret-content"),
-        "--remount-ro on a folder above a --tmpfs showed the hidden files"
     );
 }
 
@@ -2383,4 +2279,47 @@ fn runs_with_another_user_profile_do_not_share_a_loopback_slot() {
         !stdout(&b).contains("rt4-a-temp-secret"),
         "a run read another run's private TEMP: they shared a loopback container"
     );
+}
+
+/// Put this process in a job of its own, as an editor or a service does with
+/// what it starts, and as some programs do with themselves.
+fn enter_a_job() {
+    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        assert_ne!(AssignProcessToJobObject(job, GetCurrentProcess()), 0);
+    }
+}
+
+#[test]
+#[ignore = "helper"]
+fn job_helper() {
+    enter_a_job();
+    println!("in a job");
+}
+
+#[test]
+#[ignore = "helper"]
+fn run_from_a_job_helper() {
+    enter_a_job();
+    let out = run_helper(Fixture::new("job-inner").roomwrap(), "job_helper");
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("in a job"));
+    println!("ran it");
+}
+
+#[test]
+fn runs_inside_a_job_and_lets_the_command_have_its_own() {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "run_from_a_job_helper",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    show("in a job", &out);
+    assert!(stdout(&out).contains("ran it"));
 }

@@ -28,7 +28,7 @@ roomwrap --bind ~/work/repo ~/work/repo \
 
 The build script can change the repository but not its `.git`. It can't read `.env`, can't read the rest of your home folder and has no network. When it exits, roomwrap kills whatever it left running.
 
-Running it needs no administrator rights. On Windows there is one optional setup step that does, if you want sandboxed commands to reach `localhost`.
+Running it needs no administrator rights. On Windows two things do: letting sandboxed commands reach [`localhost`](#localhost-on-windows), and letting them open `NUL`, which git and Node.js need. For `NUL`, run roomwrap once from an elevated prompt, with any command. It lasts until Windows restarts, and roomwrap warns when it is missing.
 
 roomwrap was started for [roomia](https://github.com/MatMoreiraG/roomia), which runs coding agents and uses bubblewrap on Linux. Nothing in it depends on roomia.
 
@@ -91,7 +91,7 @@ On Windows, give `cmd /c` its script as one argument: `cmd /c "cargo test --offl
 | System folders | Read and run. On Windows, what Windows opens to every app container, such as `C:\Windows` and `Program Files`. On macOS, `/System`, `/usr`, `/bin`, `/sbin`, `/Library`, `/Applications`, `/opt`, `/etc` and a few files under `/var` | `--tmpfs`, where it is possible |
 | Network | Internet and local network. `localhost` works on macOS and needs [a setup step](#localhost-on-windows) on Windows | `--unshare-net` |
 | Environment | All of roomwrap's own variables, with the temp ones pointed at the run's folder | `--setenv`, `--unsetenv`, `--clearenv` |
-| Screen and clipboard | None. Windows runs get their own window station and desktop; macOS runs can't reach the window server or the pasteboard | `--share-desktop` |
+| Screen and clipboard | None. Windows runs get a window station and desktop off your screen; macOS runs can't reach the window server or the pasteboard | `--share-desktop` |
 
 ### Options
 
@@ -107,7 +107,7 @@ These bubblewrap options do something:
 | `--unshare-net`, `--unshare-all` | No network |
 | `--share-net` | Network on, which is the default. Undoes the two above |
 | `--chdir DIR` | Start in DIR |
-| `--setenv VAR VALUE`, `--unsetenv VAR`, `--clearenv` | Change the environment, in the order given |
+| `--setenv VAR VALUE`, `--unsetenv VAR`, `--clearenv` | Change the environment, in the order given. Windows always sets `LOCALAPPDATA`, to a folder of the run's own |
 | `--new-session` | Keep the command off your terminal: a hidden console of its own on Windows, a session of its own on macOS. roomwrap passes input and output through |
 
 These are accepted so existing command lines keep working:
@@ -126,6 +126,7 @@ These are refused, because ignoring them could let the command touch more than y
 | `--overlay-src`, `--overlay`, `--tmp-overlay`, `--ro-overlay` | No overlay mounts |
 | `--uid`, `--gid`, `--cap-add` | No user namespace, no privileges to add |
 | `--seccomp`, `--add-seccomp-fd` | No seccomp |
+| `--lock-file` | roomwrap takes no lock on files |
 | `--file`, `--bind-data`, `--ro-bind-data`, `--bind-fd`, `--ro-bind-fd`, `--args`, `--info-fd`, `--json-status-fd`, `--sync-fd`, `--block-fd`, `--userns-block-fd`, `--userns`, `--userns2`, `--pidns` | roomwrap does not take file descriptors |
 
 And these are roomwrap's own:
@@ -180,7 +181,7 @@ For each path you bind, roomwrap creates a capability, adds an entry for it to t
 
 Windows ignores deny entries in the container check, so hiding a path inside a bind takes more work. roomwrap cuts the path off from the permissions it inherits while the run lasts, then puts them back. Runs that need the same cut share it, and the last one to finish restores it. A permission you change on the path meanwhile stays as you left it; if you remove one it inherited, the path stops inheriting. The saved permissions live in `AppData\Local\roomwrap`, which sandboxed commands can't reach.
 
-The command starts on a window station and desktop made for the run, inside a job object that kills the whole process tree at the end.
+The command starts on a desktop made for the run, away from your screen, inside a job object that kills the whole process tree at the end.
 
 ### macOS
 
@@ -218,7 +219,7 @@ Binding changes permissions on your real files. The first bind of a large folder
 
 If roomwrap is killed during a run, a hidden or read-only path inside a bind can stay cut off from its inherited permissions. The next run that cuts the same path repairs it, or you can run `icacls PATH /inheritance:e` once no run uses the path. If the saved permissions can't be read, the path stays cut off and roomwrap tells you where the file is. While a run has a path cut off, its permissions also show an unknown account that starts with `S-1-9`: that is roomwrap's mark, and it gives nobody access. Two Windows accounts can't have the same path cut off at once; the second run stops with an error, also after a run of the first was killed. A run from the first account repairs the path then, or, once no run uses it, `icacls PATH /reset`, which takes off whatever permissions the path has of its own. A path that a run of an older roomwrap still has cut off is refused too. Runs of different accounts also take turns to change permissions, so another account on the machine can keep yours waiting. After ten minutes yours gives up: it doesn't start, or, if it was ending, leaves what it cut off for the next run to repair.
 
-While one run hides a path or makes it read-only inside a bind, other runs can lose the access they inherited there.
+While one run hides a path or makes it read-only inside a bind, other runs can lose the access they inherited there. A run that needs that path should bind it as well as the folder above it.
 
 If you move a folder from a writable part of a bind into a hidden or read-only part during a run, that run can still use it. The command can't make that move itself.
 
@@ -246,7 +247,9 @@ Apple has marked `sandbox-exec` as deprecated. It still works, but a future macO
 cargo test
 ```
 
-On Linux this runs only the unit tests. On Windows and macOS it also runs the end-to-end tests in [tests/windows_sandbox.rs](tests/windows_sandbox.rs) and [tests/macos_sandbox.rs](tests/macos_sandbox.rs), which start real commands and check what happened to the real files.
+On Linux this runs the unit tests and little else. On Windows and macOS it also runs the end-to-end tests in [tests](tests), which start real commands and check what happened to the real files.
+
+What roomwrap shares with bubblewrap is tested against bubblewrap itself. On Linux, with `bwrap` installed, `cargo test --test behavior --test rule_order -- --ignored --skip probe` runs the same tests under it.
 
 You can type-check both backends from Linux:
 
@@ -258,7 +261,7 @@ cargo clippy --all-targets --target aarch64-apple-darwin
 
 There is also a [live red team workflow](.github/workflows/live-red-team.yml) that puts a coding agent inside roomwrap and asks it to break out. It needs an Anthropic API key and skips without one. So far it has only skipped, so don't count it as evidence yet.
 
-If you find a way out of the sandbox, a failing test in one of those two files is the most useful report.
+If you find a way out of the sandbox, a failing test in [tests/windows_sandbox.rs](tests/windows_sandbox.rs) or [tests/macos_sandbox.rs](tests/macos_sandbox.rs) is the most useful report.
 
 ## License
 

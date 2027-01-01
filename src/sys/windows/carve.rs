@@ -43,6 +43,7 @@
 //! under one [`Lock`], which holds across every Windows session and account
 //! and is let go when a run dies.
 
+use super::super::fault::step;
 use super::object;
 use super::object::Id;
 use super::winutil::to_wide;
@@ -128,9 +129,9 @@ pub struct Carve {
     holder: String,
 }
 
-struct Dacl {
+pub(super) struct Dacl {
     sd: *mut c_void,
-    acl: *mut ACL,
+    pub(super) acl: *mut ACL,
 }
 
 impl Drop for Dacl {
@@ -142,7 +143,8 @@ impl Drop for Dacl {
 }
 
 /// The DACL of an open object, and whether it is protected.
-unsafe fn read_dacl(file: &File) -> Result<(Dacl, bool)> {
+pub(super) unsafe fn read_dacl(file: &File) -> Result<(Dacl, bool)> {
+    step("read a DACL")?;
     let mut dacl = Dacl {
         sd: std::ptr::null_mut(),
         acl: std::ptr::null_mut(),
@@ -171,7 +173,7 @@ unsafe fn read_dacl(file: &File) -> Result<(Dacl, bool)> {
 }
 
 /// The ACEs of `acl`, as raw bytes.
-unsafe fn aces(acl: *mut ACL) -> Result<Vec<Vec<u8>>> {
+pub(super) unsafe fn aces(acl: *mut ACL) -> Result<Vec<Vec<u8>>> {
     if acl.is_null() {
         return Ok(Vec::new());
     }
@@ -283,7 +285,8 @@ unsafe fn build_acl(aces: &[Vec<u8>]) -> Result<Vec<u32>> {
     Ok(buffer)
 }
 
-unsafe fn write_dacl(file: &File, aces: &[Vec<u8>], info: u32) -> Result<()> {
+pub(super) unsafe fn write_dacl(file: &File, aces: &[Vec<u8>], info: u32) -> Result<()> {
+    step("write a DACL")?;
     let mut buffer = unsafe { build_acl(aces)? };
     let code = unsafe {
         SetSecurityInfo(
@@ -299,6 +302,7 @@ unsafe fn write_dacl(file: &File, aces: &[Vec<u8>], info: u32) -> Result<()> {
     if code != ERROR_SUCCESS {
         return Err(anyhow!("SetSecurityInfo failed: {code}"));
     }
+    step("be done writing a DACL")?;
     Ok(())
 }
 
@@ -326,7 +330,7 @@ type Number = [u8; 16];
 
 /// What the SID of a mark starts with, up to the account: revision 1, seven
 /// subauthorities, the authority for resource managers' own use, `rwct`.
-const MARK: [u8; 12] = [1, 7, 0, 0, 0, 0, 0, 9, b'r', b'w', b'c', b't'];
+pub(super) const MARK: [u8; 12] = [1, 7, 0, 0, 0, 0, 0, 9, b'r', b'w', b'c', b't'];
 
 /// This Windows account in a mark, by where it keeps its states.
 fn account() -> [u8; 8] {
@@ -475,7 +479,8 @@ impl State {
         let Some(number) = mark else {
             return Ok(None);
         };
-        match std::fs::read(state_file(dir, &number)) {
+        let read = step("read the state").and_then(|()| std::fs::read(state_file(dir, &number)));
+        match read {
             Ok(bytes) => Self::decode(&bytes).map(Some),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
@@ -485,9 +490,15 @@ impl State {
     /// Save it for the mark with `number`, all the way to the disk.
     fn write(&self, dir: &Path, number: &Number) -> Result<()> {
         use std::io::Write;
+        step("make the state's folder")?;
         std::fs::create_dir_all(dir)?;
+        step("create the state")?;
         let mut file = File::create(state_file(dir, number))?;
-        file.write_all(&self.encode())?;
+        let bytes = self.encode();
+        let (half, rest) = bytes.split_at(bytes.len() / 2);
+        file.write_all(half)?;
+        step("write the state")?;
+        file.write_all(rest)?;
         file.sync_all()?;
         Ok(())
     }
@@ -568,7 +579,7 @@ fn state_root() -> PathBuf {
 }
 
 /// The state of the cut on one object.
-fn state_dir(id: &Id) -> PathBuf {
+pub(super) fn state_dir(id: &Id) -> PathBuf {
     state_root().join(object::hex(id))
 }
 
@@ -584,6 +595,7 @@ fn state_file(dir: &Path, number: &Number) -> PathBuf {
 /// nothing says whether it still applies.
 fn held_by_older_version(path: &Path, id: &Id) -> Result<bool> {
     const MAGIC_2: &[u8] = b"roomwrap-carve-2\n";
+    step("look for an older version's holds")?;
     for entry in std::fs::read_dir(state_root())? {
         let entry = entry?;
         if entry.file_name().len() != 24 || !entry.file_type()?.is_dir() {
@@ -703,7 +715,7 @@ fn holder_alive(name: &str) -> bool {
 /// removed. An error reading the folder is returned, never taken for an
 /// empty one.
 fn live_holders(dir: &Path) -> Result<Vec<String>> {
-    let entries = match std::fs::read_dir(dir) {
+    let entries = match step("list the holders").and_then(|()| std::fs::read_dir(dir)) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
@@ -738,6 +750,7 @@ pub struct Lock {
 
 impl Lock {
     pub fn take() -> Result<Self> {
+        step("lock")?;
         let root = state_root();
         std::fs::create_dir_all(&root)?;
         let file = std::fs::OpenOptions::new()
@@ -759,6 +772,7 @@ struct Shared(HANDLE);
 
 impl Shared {
     fn take() -> Result<Self> {
+        step("lock every account out")?;
         // SYNCHRONIZE and MUTEX_MODIFY_STATE, for any account of the machine.
         const USE: u32 = 0x10_0001;
         let error = || std::io::Error::last_os_error();
@@ -817,6 +831,7 @@ impl Drop for Shared {
 /// Open the object at `path` to change its DACL, if it is still the one with
 /// `id`.
 fn open_same(path: &Path, id: &Id) -> Result<Option<File>> {
+    step("open the path")?;
     let file = match object::open(path, READ_CONTROL | WRITE_DAC, true) {
         Ok(file) => file,
         Err(e)
@@ -874,6 +889,7 @@ fn explicit(all: &[Vec<u8>]) -> Vec<Vec<u8>> {
 /// The explicit ACEs that stand for what the open object would inherit if it
 /// were not protected.
 fn inheritable(path: &Path, file: &File) -> Result<Vec<Vec<u8>>> {
+    step("work out what it inherits")?;
     let parent = path.parent().context("it has no parent")?;
     let (above, _) = unsafe { read_dacl(&object::open(parent, READ_CONTROL, true)?)? };
     // Its owner and group stand in for CREATOR OWNER and CREATOR GROUP.
@@ -973,7 +989,7 @@ fn undo(path: &Path, file: &File, dir: &Path) -> Result<bool> {
     // to anyone, so that is no error.
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         if entry.file_name().to_string_lossy().starts_with("state-") {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = step("remove the state").and_then(|()| std::fs::remove_file(entry.path()));
         }
     }
     let _ = std::fs::remove_dir(dir);
@@ -1145,10 +1161,12 @@ pub unsafe fn carve(path: &Path, id: &Id, sids: &[*mut c_void]) -> Result<Carve>
         return Err(e);
     }
     if let Some(old) = now.mark.filter(|old| *old != number) {
-        let _ = std::fs::remove_file(state_file(&dir, &old));
+        let _ = step("remove the state before")
+            .and_then(|()| std::fs::remove_file(state_file(&dir, &old)));
     }
     let holder = holder_name();
-    if let Err(e) = std::fs::write(dir.join(&holder), b"") {
+    let hold = step("write the hold").and_then(|()| std::fs::write(dir.join(&holder), b""));
+    if let Err(e) = hold {
         // Without its file the hold would not count: let go at once.
         if live_holders(&dir)?.is_empty() {
             undo(path, &file, &dir)?;
@@ -1173,7 +1191,8 @@ impl Carve {
     /// stays, but this run no longer holds it.
     pub fn restore(&self, lock: &Result<Lock>) -> Result<()> {
         const STAYS: &str = "it stays cut off until the next run that cuts it";
-        match std::fs::remove_file(self.dir.join(&self.holder)) {
+        let holder = self.dir.join(&self.holder);
+        match step("remove the hold").and_then(|()| std::fs::remove_file(holder)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).context(STAYS),
             _ => {}
         }
@@ -1249,6 +1268,71 @@ mod tests {
         let mut short = package_ace(0, 3, 0);
         short.truncate(14);
         assert!(sid_of(&short).is_none());
+        let long = [&[1, 3], &USERS[2..]].concat();
+        assert!(sid_of(&entry(0, &long, READ, 0)).is_none());
+        assert_eq!(app_package_kind(EVERY_APP), Some(2));
+        assert_eq!(app_package_kind(&EVERY_APP[..8]), None);
+        assert_eq!(app_package_kind(&[&[1, 0], &EVERY_APP[2..]].concat()), None);
+        assert_eq!(app_package_kind(USERS), None);
+    }
+
+    #[test]
+    fn an_ace_is_valid_when_its_size_and_sid_hold_together() {
+        let nobody = [1, 0, 0, 0, 0, 0, 0, 0];
+        for kind in [0, 1] {
+            assert!(valid_ace(&entry(kind, USERS, READ, 0)));
+            assert!(valid_ace(&entry(kind, &nobody, READ, 0)));
+            // A SID longer than what is there, one of a kind there isn't,
+            // and none at all.
+            assert!(!valid_ace(&entry(
+                kind,
+                &[&[1, 3], &USERS[2..]].concat(),
+                READ,
+                0
+            )));
+            assert!(!valid_ace(&entry(
+                kind,
+                &[&[2], &USERS[1..]].concat(),
+                READ,
+                0
+            )));
+            assert!(!valid_ace(&entry(kind, &[], READ, 0)));
+        }
+        // Of the other kinds only the size is looked at.
+        assert!(valid_ace(&[17, 0, 4, 0]));
+        assert!(valid_ace(&entry(17, &[9; 8], READ, 0)));
+        assert!(!valid_ace(&[17, 0, 5, 0]));
+        assert!(!valid_ace(&[17, 0, 3]));
+        assert!(!valid_ace(&[]));
+    }
+
+    /// What was taken out goes back where it was, and never ahead of a deny.
+    #[test]
+    fn what_a_cut_took_out_goes_back_in_its_place() {
+        let [a, b, c, d] = [EVERYONE, USERS, GUESTS, EVERY_APP].map(|sid| entry(0, sid, READ, 0));
+        let state = |saved: &[&Vec<u8>], written: &[&Vec<u8>]| State {
+            protected: true,
+            saved: saved.iter().copied().cloned().collect(),
+            copies: Vec::new(),
+            written: written.iter().copied().cloned().collect(),
+        };
+        let inherits = || Ok(Vec::new());
+        let now = [a.clone(), c.clone(), d.clone()];
+        let (aces, _) = state(&[&a, &b, &c], &[&a, &c])
+            .undone(&now, true, inherits)
+            .unwrap();
+        assert_eq!(aces, [a.clone(), b.clone(), c.clone(), d.clone()]);
+        // Two of them in a row, too.
+        let now = [a.clone(), d.clone()];
+        let (aces, _) = state(&[&a, &b, &c], &[&a])
+            .undone(&now, true, inherits)
+            .unwrap();
+        assert_eq!(aces, [a.clone(), b, c, d]);
+        let deny = entry(1, GUESTS, READ, 0);
+        let (aces, _) = state(&[&a], &[])
+            .undone(std::slice::from_ref(&deny), true, inherits)
+            .unwrap();
+        assert_eq!(aces, [deny, a]);
     }
 
     #[test]
@@ -2082,9 +2166,40 @@ mod tests {
     }
 
     #[test]
-    fn an_id_no_process_has_is_gone() {
+    fn a_look_tells_a_running_process_from_one_that_is_gone() {
         // Process ids are multiples of four, so this one is never in use.
         assert_eq!(look(0xFFFF_FFF1), Seen::Gone);
+        let mut child = std::process::Command::new("cmd")
+            .args(["/d", "/c", "exit 0"])
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        // Its id is still taken: `child` has it open.
+        assert_eq!(look(child.id()), Seen::Gone);
+        let Seen::Running {
+            started: Some(started),
+        } = look(std::process::id())
+        else {
+            panic!("this process is running");
+        };
+        // In tenths of microseconds since 1601.
+        let since_1970 = started / 10_000_000 - 11_644_473_600;
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        assert!((now - 86_400..=now).contains(&since_1970));
+    }
+
+    /// Only a path that isn't there, or another object now, needs nothing
+    /// put back. Any other failure is one.
+    #[test]
+    fn a_path_that_cannot_be_opened_is_not_one_that_is_gone() {
+        let folder = Folder::new("gone");
+        assert!(open_same(&folder.path, &folder.id).unwrap().is_some());
+        assert!(open_same(&folder.parent, &folder.id).unwrap().is_none());
+        let gone = folder.parent.join("gone");
+        assert!(open_same(&gone, &folder.id).unwrap().is_none());
+        assert!(open_same(&folder.parent.join("a|b"), &folder.id).is_err());
+        assert_eq!(live_holders(&gone).unwrap(), Vec::<String>::new());
+        assert!(live_holders(&folder.parent.join("a|b")).is_err());
     }
 
     #[test]
@@ -2127,6 +2242,7 @@ mod tests {
     #[test]
     fn the_lock_is_a_file_lock_the_system_holds() {
         let held = Lock::take().unwrap();
+        assert!(state_root().starts_with(super::super::state_dir()));
         let other = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
