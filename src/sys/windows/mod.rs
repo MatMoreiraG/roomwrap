@@ -224,8 +224,12 @@ struct RunAcls {
 
 impl Drop for RunAcls {
     fn drop(&mut self) {
+        if self.carves.is_empty() {
+            return;
+        }
+        let lock = carve::Lock::take();
         for c in self.carves.iter().rev() {
-            if let Err(e) = c.restore() {
+            if let Err(e) = c.restore(&lock) {
                 eprintln!(
                     "roomwrap: warning: could not restore the ACL of {}: {e:#}",
                     c.path().display()

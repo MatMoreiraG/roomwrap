@@ -39,7 +39,7 @@
 //!
 //! A state that can't be read is left where it is and the path stays cut:
 //! that path has less access than it should, never more, and nothing needed
-//! to put it back is lost. Every change to a DACL, grants included, is made
+//! to put it back is lost. Every change to a file's DACL, grants included, is made
 //! under one [`Lock`], which holds across every Windows session and account
 //! and is let go when a run dies.
 
@@ -492,18 +492,18 @@ impl State {
         Ok(())
     }
 
-    /// Whether someone took one of the copies of inherited ACEs off.
-    fn taken_off(&self, now: &[Vec<u8>], is_protected: bool) -> bool {
-        is_protected && !self.protected && self.copies.iter().any(|copy| is_off(copy, now))
-    }
-
     /// The path's own explicit ACEs, given the explicit ones on it `now`.
     ///
     /// It starts from what is there now, so an ACE someone took off, changed
     /// or added stays that way, in the order they left. The copies of
     /// inherited ACEs go, and what the cut took out comes back in its place.
     fn own(&self, now: &[Vec<u8>]) -> Vec<Vec<u8>> {
-        let mut own = without(now, &without(&self.copies, &without(&self.written, now)));
+        if now == self.written {
+            return self.saved.clone();
+        }
+        // No copy was put there of one the path also has of its own.
+        let put = without(&self.written, &self.saved);
+        let mut own = without(now, &without(&put, &without(&self.written, now)));
         let mut dropped = without(
             &without(&self.saved, &self.written),
             &without(now, &self.written),
@@ -538,15 +538,14 @@ impl State {
         is_protected: bool,
         inherits: impl FnOnce() -> Result<Vec<Vec<u8>>>,
     ) -> Result<(Vec<Vec<u8>>, bool)> {
-        if !self.taken_off(now, is_protected) {
-            let as_written = now == self.written;
-            return Ok((
-                self.own(now),
-                self.protected && (is_protected || as_written),
-            ));
-        }
-        let off: Vec<_> = self.copies.iter().filter(|c| is_off(c, now)).collect();
         let mut own = self.own(now);
+        // Still there as it was, or as part of one that lets in more.
+        let is_there = |copy: &Vec<u8>| now.contains(copy) || own.iter().any(|o| includes(o, copy));
+        let off: Vec<_> = self.copies.iter().filter(|c| !is_there(c)).collect();
+        if !is_protected || self.protected || off.is_empty() {
+            let as_written = now == self.written;
+            return Ok((own, self.protected && (is_protected || as_written)));
+        }
         own.extend(inherits()?.into_iter().filter(|ace| {
             if self.copies.contains(ace) {
                 return now.contains(ace);
@@ -561,12 +560,6 @@ impl State {
         }));
         Ok((own, true))
     }
-}
-
-/// Whether `copy`, which a cut put on a path, is no longer there `now`, not
-/// even as part of an ACE that lets in more.
-fn is_off(copy: &[u8], now: &[Vec<u8>]) -> bool {
-    !now.iter().any(|ace| includes(ace, copy))
 }
 
 /// Where shared cut state lives.
@@ -754,7 +747,7 @@ impl Lock {
             .truncate(false)
             .open(root.join("lock"))?;
         file.lock()?;
-        let shared = Shared::take()?;
+        let shared = Shared::take().context("lock every account's permission changes")?;
         Ok(Self { shared, file })
     }
 }
@@ -782,14 +775,14 @@ impl Shared {
                 std::ptr::null_mut(),
             ) == 0
             {
-                return Err(error()).context("lock every account's permission changes");
+                return Err(error().into());
             }
             let name = to_wide("Global\\roomwrap-permissions");
             let handle = CreateMutexExW(&attributes, name.as_ptr(), 0, USE);
             let failed = handle.is_null().then(error);
             LocalFree(attributes.lpSecurityDescriptor as HLOCAL);
             if let Some(e) = failed {
-                return Err(e).context("lock every account's permission changes");
+                return Err(e.into());
             }
             Self(handle)
         };
@@ -802,7 +795,7 @@ impl Shared {
                     "roomwrap: waiting for a run of another Windows account to change permissions"
                 ),
                 WAIT_TIMEOUT => {}
-                _ => return Err(error()).context("lock every account's permission changes"),
+                _ => return Err(error().into()),
             }
         }
         Err(anyhow!(
@@ -1060,7 +1053,12 @@ pub unsafe fn carve(path: &Path, id: &Id, sids: &[*mut c_void]) -> Result<Carve>
         ));
     };
     let (mut kept, copies) = unsafe { cut(&all, sids) };
-    kept.extend_from_slice(&copies);
+    for copy in &copies {
+        // Windows would merge it with the one that is there.
+        if !kept.contains(copy) {
+            kept.push(copy.clone());
+        }
+    }
     let as_cut = kept == all && now.protected;
     let state = match state {
         // It can't be read, but nothing else changed: hold it as it is.
@@ -1070,17 +1068,17 @@ pub unsafe fn carve(path: &Path, id: &Id, sids: &[*mut c_void]) -> Result<Carve>
             // too. Should the path inherit again meanwhile (changed by hand),
             // cut it again.
             let explicit = explicit(&all);
+            // Those this run cuts are not taken off by anyone.
+            let mut before = state.copies.clone();
+            before.retain(|copy| {
+                !unsafe { is_for(copy, sids) } && (now.protected || explicit.contains(copy))
+            });
             Some(State {
                 protected: state.protected && (now.protected || explicit == state.written),
                 saved: state.own(&explicit),
                 // One someone took off stays here: that it is missing is how
                 // the end of the cut knows.
-                copies: if now.protected {
-                    state.copies
-                } else {
-                    let back = |copy: &Vec<u8>| explicit.contains(copy);
-                    [state.copies.into_iter().filter(back).collect(), copies].concat()
-                },
+                copies: [before, copies].concat(),
                 written: kept,
             })
         }
@@ -1170,24 +1168,25 @@ impl Carve {
         &self.path
     }
 
-    /// Let go of the cut. The last run to let go undoes it. If the other
-    /// holders can't be listed, the cut stays.
-    pub fn restore(&self) -> Result<()> {
-        let _lock = Lock::take()?;
+    /// Let go of the cut. The last run to let go undoes it, under `lock`. If
+    /// that could not be had, or the other holders can't be listed, the cut
+    /// stays, but this run no longer holds it.
+    pub fn restore(&self, lock: &Result<Lock>) -> Result<()> {
+        const STAYS: &str = "it stays cut off until the next run that cuts it";
         match std::fs::remove_file(self.dir.join(&self.holder)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).context("it stays cut off until the next run that cuts it");
-            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).context(STAYS),
             _ => {}
         }
-        if !live_holders(&self.dir)?.is_empty() {
+        if let Err(e) = lock {
+            return Err(anyhow!("{STAYS}: {e:#}"));
+        }
+        if !live_holders(&self.dir).context(STAYS)?.is_empty() {
             return Ok(());
         }
         // One that started meanwhile saved the path as cut, and leaves it so.
-        if held_by_older_version(&self.path, &self.id)? {
+        if held_by_older_version(&self.path, &self.id).context(STAYS)? {
             return Err(anyhow!(
-                "a run of an older roomwrap has it cut off too; it stays so until the next run \
-                 that cuts it"
+                "a run of an older roomwrap has it cut off too; {STAYS}"
             ));
         }
         let file = open_same(&self.path, &self.id)?
@@ -1310,6 +1309,12 @@ mod tests {
     /// A capability a run may hold.
     const CAPABILITY: &[u8] = &[1, 2, 0, 0, 0, 0, 0, 15, 3, 0, 0, 0, 9, 9, 0, 0];
 
+    impl Carve {
+        fn undo(&self) -> Result<()> {
+            self.restore(&Lock::take())
+        }
+    }
+
     /// A real folder to cut, inside one that lets Everyone and Users in and
     /// passes that on.
     struct Folder {
@@ -1402,6 +1407,7 @@ mod tests {
             entry(0, EVERY_APP, READ, BELOW),
             entry(0, USERS, READ, BELOW),
             entry(0, GUESTS, 0x1000_0000, BELOW | 0x8),
+            entry(1, GUESTS, MODIFY, 0),
         ];
         for protected in [false, true] {
             set(&folder.path, &own, protected);
@@ -1410,9 +1416,9 @@ mod tests {
             let (cut, is_protected) = get(&folder.path);
             assert!(is_protected && !cut.iter().any(|ace| allows_app_package(ace, &[2])));
             let second = folder.cut();
-            first.restore().unwrap();
+            first.undo().unwrap();
             assert!(get(&folder.path).1, "still held");
-            second.restore().unwrap();
+            second.undo().unwrap();
             assert_eq!(get(&folder.path), before);
             assert!(!folder.state().exists());
         }
@@ -1433,13 +1439,13 @@ mod tests {
             let held = folder.cut();
             let cut = get(&folder.path);
             std::fs::write(folder.state(), b"damaged").unwrap();
-            let _ = held.restore();
+            let _ = held.undo();
             assert_eq!(get(&folder.path), cut, "protected before: {protected}");
             assert_eq!(std::fs::read(folder.state()).unwrap(), b"damaged");
             // A later run is not stuck on it, and changes nothing either.
             let later = folder.cut();
             assert_eq!(get(&folder.path), cut);
-            let _ = later.restore();
+            let _ = later.undo();
             assert_eq!(get(&folder.path), cut);
             assert_eq!(std::fs::read(folder.state()).unwrap(), b"damaged");
         }
@@ -1464,13 +1470,13 @@ mod tests {
         let aside = state.with_file_name("aside");
         std::fs::rename(&state, &aside).unwrap();
         std::fs::create_dir(&state).unwrap();
-        let _ = held.restore();
+        let _ = held.undo();
         assert_eq!(get(&folder.path), cut);
         let later = folder.cut();
         assert_eq!(get(&folder.path), cut);
         std::fs::remove_dir(&state).unwrap();
         std::fs::rename(&aside, &state).unwrap();
-        later.restore().unwrap();
+        later.undo().unwrap();
         assert_eq!(get(&folder.path), before);
     }
 
@@ -1479,7 +1485,7 @@ mod tests {
         let folder = Folder::new("damaged-reopened");
         let held = folder.cut();
         std::fs::write(folder.state(), b"damaged").unwrap();
-        let _ = held.restore();
+        let _ = held.undo();
         // Someone let every app in meanwhile.
         let app = entry(0, EVERY_APP, READ, 0);
         edit(&folder.path, |aces| aces.push(app.clone()));
@@ -1491,7 +1497,7 @@ mod tests {
         let before = own();
         let later = folder.cut();
         assert!(!own().0.contains(&app));
-        later.restore().unwrap();
+        later.undo().unwrap();
         assert_eq!(own(), before);
         // The damaged file is still there for whoever wants to look.
         let kept = state_dir(&folder.id).join("damaged-1");
@@ -1515,9 +1521,9 @@ mod tests {
                 edit(&folder.path, |aces| aces.push(own[2].clone()));
                 folder.cut()
             });
-            first.restore().unwrap();
+            first.undo().unwrap();
             if let Some(second) = second {
-                second.restore().unwrap();
+                second.undo().unwrap();
             }
             let (now, protected) = get(&folder.path);
             assert!(!protected);
@@ -1544,7 +1550,7 @@ mod tests {
                 *ace = narrow.clone();
             }
         });
-        held.restore().unwrap();
+        held.undo().unwrap();
         let (now, _) = get(&folder.path);
         assert!(now.contains(&narrow) && !now.contains(&wide));
     }
@@ -1560,7 +1566,7 @@ mod tests {
             assert!(aces.contains(&users));
             aces.retain(|ace| *ace != users);
         });
-        held.restore().unwrap();
+        held.undo().unwrap();
         let (now, protected) = get(&folder.path);
         assert!(protected);
         assert_eq!(now, [entry(0, EVERYONE, FULL, BELOW)]);
@@ -1579,7 +1585,7 @@ mod tests {
                 *ace = more.clone();
             }
         });
-        held.restore().unwrap();
+        held.undo().unwrap();
         let (now, protected) = get(&folder.path);
         assert!(!protected);
         assert_eq!(
@@ -1599,7 +1605,7 @@ mod tests {
         set(&folder.path, &[entry(0, EVERYONE, FULL, BELOW)], false);
         let held = folder.cut();
         edit(&folder.path, |aces| aces.insert(0, deny.clone()));
-        held.restore().unwrap();
+        held.undo().unwrap();
         assert_eq!(get(&folder.path).0[0], deny);
     }
 
@@ -1613,13 +1619,13 @@ mod tests {
         set(&folder.parent, &[deny.clone(), all.clone()], true);
         set(&folder.path, &[deny.clone(), all.clone()], false);
         let before = get(&folder.path);
-        folder.cut().restore().unwrap();
+        folder.cut().undo().unwrap();
         assert_eq!(get(&folder.path), before);
         // The same when something else on it changed meanwhile.
         let held = folder.cut();
         let users = entry(0, USERS, MODIFY, BELOW);
         edit(&folder.path, |aces| aces.push(users.clone()));
-        held.restore().unwrap();
+        held.undo().unwrap();
         let (now, _) = get(&folder.path);
         assert_eq!(now[..3], [deny, all, users]);
     }
@@ -1641,7 +1647,7 @@ mod tests {
         let held = folder.cut();
         let (cut, _) = get(&folder.path);
         set(&folder.path, &cut, false);
-        held.restore().unwrap();
+        held.undo().unwrap();
         assert_eq!(get(&folder.path), before);
     }
 
@@ -1670,7 +1676,7 @@ mod tests {
                 set(&folder.path, &[], false);
             }
             let replaced = get(&folder.path);
-            assert!(held.restore().is_err(), "it says so");
+            assert!(held.undo().is_err(), "it says so");
             assert_eq!(get(&folder.path), replaced);
             assert!(!folder.state().exists());
         }
@@ -1688,9 +1694,9 @@ mod tests {
         let id = object::id(&object::open(&a, READ_CONTROL, true).unwrap()).unwrap();
         let hold = |path: &Path| unsafe { carve(path, &id, &[]) }.unwrap();
         let (first, second) = (hold(&a), hold(&b));
-        first.restore().unwrap();
+        first.undo().unwrap();
         assert!(get(&b).1, "opened while the other name was still cut");
-        second.restore().unwrap();
+        second.undo().unwrap();
         assert_eq!(get(&b), before);
     }
 
@@ -1710,9 +1716,9 @@ mod tests {
         assert!(lets_in(&folder.path) && lets_in(&sub), "another run's rule");
         let second = folder.cut_for(&[CAPABILITY]);
         assert!(!lets_in(&folder.path) && !lets_in(&sub));
-        first.restore().unwrap();
+        first.undo().unwrap();
         assert!(!lets_in(&folder.path) && !lets_in(&sub));
-        second.restore().unwrap();
+        second.undo().unwrap();
         assert_eq!((get(&folder.path), get(&sub)), before);
     }
 
@@ -1731,8 +1737,8 @@ mod tests {
         });
         let second = folder.cut();
         edit(&folder.path, |aces| aces.retain(|ace| *ace != more));
-        first.restore().unwrap();
-        second.restore().unwrap();
+        first.undo().unwrap();
+        second.undo().unwrap();
         let (now, protected) = get(&folder.path);
         assert!(protected);
         assert!(!now.contains(&users) && !now.contains(&more));
@@ -1745,10 +1751,10 @@ mod tests {
         let cut = get(&folder.path);
         std::fs::write(folder.state(), b"damaged").unwrap();
         let third = folder.cut();
-        first.restore().unwrap();
-        second.restore().unwrap();
+        first.undo().unwrap();
+        second.undo().unwrap();
         assert_eq!(get(&folder.path), cut);
-        assert!(third.restore().is_err());
+        assert!(third.undo().is_err());
         assert_eq!(get(&folder.path), cut);
     }
 
@@ -1760,12 +1766,12 @@ mod tests {
         set(&folder.path, std::slice::from_ref(&app), false);
         let held = folder.cut();
         let open = object::open(&folder.state(), 0x8000_0000, false).unwrap();
-        let _ = held.restore();
+        let _ = held.undo();
         assert!(get(&folder.path).0.contains(&app));
         edit(&folder.path, |aces| aces.retain(|ace| *ace != app));
         let revoked = get(&folder.path);
         drop(open);
-        folder.cut().restore().unwrap();
+        folder.cut().undo().unwrap();
         assert_eq!(get(&folder.path), revoked);
         assert!(!folder.state().exists());
     }
@@ -1791,7 +1797,7 @@ mod tests {
                 std::fs::remove_file(entry.path()).unwrap();
             }
         }
-        first.restore().unwrap();
+        first.undo().unwrap();
         let (now, protected) = get(&folder.path);
         assert!(!protected && !now.contains(&capability));
         assert!(!state_dir(&folder.id).exists());
@@ -1799,13 +1805,20 @@ mod tests {
 
     /// A hold of the version before this one on the object `id`, which goes
     /// by the path it was cut through: any name of the right length will do.
+    /// That version takes the same lock, which other tests rely on too.
     fn older_hold(id: &Id, holder: &str) -> PathBuf {
+        let _lock = Lock::take().unwrap();
         let dir = state_root().join(&object::hex(id)[..24]);
         std::fs::create_dir_all(&dir).unwrap();
         let state = [&b"roomwrap-carve-2\n"[..], id, &[0; 9]].concat();
         std::fs::write(dir.join("state"), state).unwrap();
         std::fs::write(dir.join(holder), b"").unwrap();
         dir
+    }
+
+    fn remove_older(dir: PathBuf) {
+        let _lock = Lock::take().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// That version puts back what it saved whoever else needs the cut, so
@@ -1818,24 +1831,23 @@ mod tests {
         let before = get(&folder.path);
         assert!(cut().is_err());
         assert_eq!(get(&folder.path), before);
-        std::fs::remove_dir_all(&older).unwrap();
+        remove_older(older);
         // One that starts later saves the path as cut, and leaves it so.
         let held = folder.cut();
         let closed = get(&folder.path);
         let older = older_hold(&folder.id, &holder_name());
-        assert!(held.restore().is_err(), "it says so");
+        assert!(held.undo().is_err(), "it says so");
         assert_eq!(get(&folder.path), closed);
-        std::fs::remove_dir_all(&older).unwrap();
+        remove_older(older);
         // One on another object is no trouble, and neither is one that died:
         // what it saved is kept, but not put back.
         let other = older_hold(&[7; 24], &holder_name());
         let older = older_hold(&folder.id, "holder-4294963185-1-0");
-        folder.cut().restore().unwrap();
+        folder.cut().undo().unwrap();
         assert_eq!(get(&folder.path), before);
         assert!(older.join("damaged-1").exists() && !older.join("state").exists());
-        for dir in [other, older] {
-            std::fs::remove_dir_all(dir).unwrap();
-        }
+        remove_older(other);
+        remove_older(older);
     }
 
     #[test]
@@ -1871,12 +1883,50 @@ mod tests {
             &[everyone.clone(), users.clone(), owner],
             true,
         );
-        held.restore().unwrap();
+        held.undo().unwrap();
         let (now, protected) = get(&folder.path);
         assert!(protected && now.contains(&everyone));
         assert!(!now.contains(&users) && !now.contains(&guests));
         // All but those two and the mark: what stands for CREATOR OWNER too.
         assert_eq!(now.len(), all - 3);
+    }
+
+    /// Also when another one covered it then, which the folder above has since
+    /// taken back.
+    #[test]
+    fn an_inherited_ace_taken_off_beside_a_wider_one_stays_off() {
+        let folder = Folder::new("taken-beside-wider");
+        let [read, full] = [READ, FULL].map(|mask| entry(0, USERS, mask, BELOW));
+        let all = entry(0, EVERYONE, FULL, BELOW);
+        set(&folder.parent, &[all.clone(), read.clone(), full], true);
+        let held = folder.cut();
+        edit(&folder.path, |aces| aces.retain(|ace| *ace != read));
+        set(&folder.parent, &[all.clone(), read], true);
+        held.undo().unwrap();
+        assert_eq!(get(&folder.path), (vec![all], true));
+    }
+
+    /// A deny the path has of its own and inherits too is one ACE in the cut.
+    /// It is still the path's own after another run's.
+    #[test]
+    fn a_deny_that_is_also_inherited_stays_the_paths_own() {
+        let folder = Folder::new("own-deny");
+        let deny = entry(1, GUESTS, MODIFY, BELOW);
+        let allow = entry(0, GUESTS, FULL, BELOW);
+        let all = entry(0, EVERYONE, FULL, BELOW);
+        set(&folder.parent, &[deny.clone(), all], true);
+        set(&folder.path, &[deny.clone(), allow.clone()], false);
+        let before = get(&folder.path);
+        let first = folder.cut();
+        // So that it isn't just as the cut left it.
+        edit(&folder.path, |aces| aces.push(entry(0, EVERYONE, READ, 0)));
+        let second = folder.cut();
+        first.undo().unwrap();
+        second.undo().unwrap();
+        let (now, protected) = get(&folder.path);
+        assert!(!protected);
+        assert!(now.iter().position(|ace| *ace == deny) < now.iter().position(|ace| *ace == allow));
+        assert!(now.contains(&deny), "{now:?} was {before:?}");
     }
 
     /// The same whenever it happens beside a second run, and what the folder
@@ -1914,11 +1964,11 @@ mod tests {
             if when == 1 {
                 change();
             }
-            first.restore().unwrap();
+            first.undo().unwrap();
             if when == 2 {
                 change();
             }
-            second.restore().unwrap();
+            second.undo().unwrap();
             let mut left = vec![deny.clone(), all.clone()];
             if edited {
                 left.insert(0, more.clone());
@@ -1944,8 +1994,8 @@ mod tests {
         assert!(lets_in(), "nothing to test");
         let held = folder.cut_for(&[CAPABILITY]);
         assert!(!lets_in());
-        held.restore().unwrap();
-        other.restore().unwrap();
+        held.undo().unwrap();
+        other.undo().unwrap();
     }
 
     /// Two accounts can't both find a path uncut and cut it.
@@ -1979,10 +2029,10 @@ mod tests {
             let cut = get(&folder.path);
             let file = folder.state();
             let state = std::fs::read(&file).unwrap();
-            held.restore().unwrap();
+            held.undo().unwrap();
             let dir = state_dir(&folder.id);
             let after_a_kill = |what: &str| {
-                folder.cut().restore().unwrap();
+                folder.cut().undo().unwrap();
                 assert_eq!(get(&folder.path), before, "killed {what}, {protected}");
                 assert!(!folder.state().exists());
             };
