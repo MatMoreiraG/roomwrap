@@ -940,11 +940,6 @@ fn rt2_read_helper() {
 /// ATTACK: `--tmpfs` a path that every app container may read (Windows' own
 /// folders, `Program Files`, and anything a program opened to
 /// `ALL APPLICATION PACKAGES`), with no bind above it.
-///
-/// `run_acls` (src/sys/windows/mod.rs) only cuts a hidden path when a rule
-/// above it exists, so the `ALL APPLICATION PACKAGES` grant is never cut and
-/// the hide does nothing. The README promises `--tmpfs` makes the path
-/// inaccessible.
 #[test]
 fn a_hide_holds_where_every_app_container_may_read() {
     let fx = Fixture::new("rt2-aap-hide");
@@ -2284,4 +2279,46 @@ fn runs_with_another_user_profile_do_not_share_a_loopback_slot() {
         !stdout(&b).contains("rt4-a-temp-secret"),
         "a run read another run's private TEMP: they shared a loopback container"
     );
+}
+
+/// Put this process in a job of its own, as an editor or a service does with
+/// what it starts, and as some programs do with themselves.
+fn enter_a_job() {
+    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        assert_ne!(AssignProcessToJobObject(job, GetCurrentProcess()), 0);
+    }
+}
+
+#[test]
+#[ignore = "helper"]
+fn job_helper() {
+    enter_a_job();
+    println!("in a job");
+}
+
+#[test]
+#[ignore = "helper"]
+fn run_from_a_job_helper() {
+    enter_a_job();
+    let out = run_helper(Fixture::new("job-inner").roomwrap(), "job_helper");
+    assert!(out.status.success());
+    println!("ran it");
+}
+
+#[test]
+fn runs_inside_a_job_and_lets_the_command_have_its_own() {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "run_from_a_job_helper",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    show("in a job", &out);
+    assert!(stdout(&out).contains("ran it"));
 }

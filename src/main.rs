@@ -604,10 +604,12 @@ mod tests {
         let mut described = documented("These bubblewrap options do something").concat();
         described.extend(documented("And these are roomwrap's own").concat());
         for flag in described.iter().map(|flag| flag.split(' ').next().unwrap()) {
-            // The last three take no command and have tests of their own.
+            // These take no command and have tests of their own.
             assert!(
                 doing.iter().any(|(line, _)| line[0] == flag)
-                    || ["--revoke", "--allow-loopback", "--disallow-loopback"].contains(&flag),
+                    || flag == "--revoke"
+                    || flag.starts_with("--allow-")
+                    || flag.starts_with("--disallow-"),
                 "{flag} has no line above"
             );
         }

@@ -13,7 +13,8 @@
 //!
 //! Only an administrator may name a window station. Anyone else gets the one
 //! Windows keeps for programs of their logon that are not on the screen. Runs
-//! share it, each on a desktop of its own.
+//! share it, each on a desktop of its own, and a run only adds its container to
+//! it meanwhile. One that is killed leaves that there until the logon ends.
 
 use std::ffi::c_void;
 
@@ -28,13 +29,11 @@ use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptor
 use windows_sys::Win32::Security::Authorization::SDDL_REVISION_1;
 use windows_sys::Win32::Security::Authorization::SE_WINDOW_OBJECT;
 use windows_sys::Win32::Security::GetTokenInformation;
-use windows_sys::Win32::Security::LABEL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-use windows_sys::Win32::Security::SetUserObjectSecurity;
 use windows_sys::Win32::Security::TOKEN_QUERY;
 use windows_sys::Win32::Security::TOKEN_USER;
 use windows_sys::Win32::Security::TokenUser;
-use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC, WRITE_OWNER};
+use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
 use windows_sys::Win32::System::StationsAndDesktops::CloseDesktop;
 use windows_sys::Win32::System::StationsAndDesktops::CloseWindowStation;
 use windows_sys::Win32::System::StationsAndDesktops::CreateDesktopW;
@@ -119,16 +118,16 @@ fn user_sid() -> Result<String, Error> {
 }
 
 /// A security descriptor that gives the user, SYSTEM and the container, if
-/// any, full access, and the low integrity label containers run at.
+/// any, full access. With a container it also has the low integrity label
+/// containers run at.
 struct Descriptor(*mut c_void);
 
 impl Descriptor {
     fn new(container: Option<*mut c_void>) -> Result<Self, Error> {
         let mut sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;{})", user_sid()?);
         if let Some(sid) = container {
-            sddl += &format!("(A;;GA;;;{})", sid_string(sid)?);
+            sddl += &format!("(A;;GA;;;{})S:(ML;;NW;;;LW)", sid_string(sid)?);
         }
-        sddl += "S:(ML;;NW;;;LW)";
         let wide = to_wide(&sddl);
         let mut sd: *mut c_void = std::ptr::null_mut();
         if unsafe {
@@ -169,14 +168,15 @@ struct Station {
 
 impl Station {
     /// The one of this logon for programs that are not on the screen, opened
-    /// to `container`. Another run, or another program, may be on it.
+    /// to `container`. Another run, or another program, may be on it, so
+    /// nothing else about it changes, its integrity label included.
     fn of_logon(container: *mut c_void) -> Result<Self, Error> {
         let descriptor = Descriptor::new(None)?;
         let handle = unsafe {
             CreateWindowStationW(
                 std::ptr::null(),
                 0,
-                WINSTA_ALL_ACCESS | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+                WINSTA_ALL_ACCESS | READ_CONTROL | WRITE_DAC,
                 &descriptor.attributes(),
             )
         };
@@ -188,11 +188,6 @@ impl Station {
             guest: Some(container),
         };
         station.allow(container, STATION_USE)?;
-        // The label, in case another program made it.
-        if unsafe { SetUserObjectSecurity(handle, &LABEL_SECURITY_INFORMATION, descriptor.0) } == 0
-        {
-            return Err(last_error("SetUserObjectSecurity"));
-        }
         Ok(station)
     }
 
@@ -209,7 +204,9 @@ impl Drop for Station {
     fn drop(&mut self) {
         if let Some(container) = self.guest {
             // The container is gone in a moment, and with it the use of this.
-            let _ = self.allow(container, 0);
+            if let Err(e) = self.allow(container, 0) {
+                eprintln!("roomwrap: warning: it stays listed on the window station: {e}");
+            }
         }
         unsafe { CloseWindowStation(self.handle) };
     }
@@ -312,5 +309,71 @@ impl PrivateDesktop {
 impl Drop for PrivateDesktop {
     fn drop(&mut self) {
         unsafe { CloseDesktop(self.desktop) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::windows::appcontainer::Sid;
+    use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+    use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION};
+
+    /// The DACL and integrity label of a window station, in words.
+    fn security(station: HWINSTA) -> String {
+        let what = DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        let mut out: *mut u16 = std::ptr::null_mut();
+        let mut len = 0;
+        unsafe {
+            let code = GetSecurityInfo(
+                station,
+                SE_WINDOW_OBJECT,
+                what,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            );
+            assert_eq!(code, 0);
+            let revision = SDDL_REVISION_1;
+            let done = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd, revision, what, &mut out, &mut len,
+            );
+            assert_ne!(done, 0);
+            let text = std::slice::from_raw_parts(out, len as usize);
+            let text = String::from_utf16_lossy(text);
+            LocalFree(out as HLOCAL);
+            LocalFree(sd as HLOCAL);
+            // Other tests have their containers on it at the same time.
+            let text = text.trim_end_matches('\0').split_inclusive(')');
+            text.filter(|ace| !ace.contains(";;;S-1-15-2-")).collect()
+        }
+    }
+
+    /// The logon's station is there for other programs too: a run only adds
+    /// its container to it, and takes it off again.
+    #[test]
+    fn the_logons_window_station_is_left_as_it_was() {
+        // As another program has it.
+        let theirs = Station {
+            handle: unsafe {
+                let access = WINSTA_ALL_ACCESS | READ_CONTROL | WRITE_DAC;
+                CreateWindowStationW(std::ptr::null(), 0, access, std::ptr::null())
+            },
+            guest: None,
+        };
+        assert!(!theirs.handle.is_null());
+        let label = |text: &str| text.split_once("S:").map(|(_, label)| label.to_string());
+        let before = security(theirs.handle);
+        let guest = Sid::capability("roomwrap.test.station").unwrap();
+        let ours = Station::of_logon(guest.as_ptr()).unwrap();
+        let during = security(theirs.handle);
+        assert_ne!(during, before);
+        assert_eq!(label(&during), label(&before));
+        drop(ours);
+        assert_eq!(security(theirs.handle), before);
     }
 }

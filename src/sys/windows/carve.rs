@@ -285,7 +285,7 @@ unsafe fn build_acl(aces: &[Vec<u8>]) -> Result<Vec<u32>> {
     Ok(buffer)
 }
 
-unsafe fn write_dacl(file: &File, aces: &[Vec<u8>], info: u32) -> Result<()> {
+pub(super) unsafe fn write_dacl(file: &File, aces: &[Vec<u8>], info: u32) -> Result<()> {
     step("write a DACL")?;
     let mut buffer = unsafe { build_acl(aces)? };
     let code = unsafe {
@@ -330,7 +330,7 @@ type Number = [u8; 16];
 
 /// What the SID of a mark starts with, up to the account: revision 1, seven
 /// subauthorities, the authority for resource managers' own use, `rwct`.
-const MARK: [u8; 12] = [1, 7, 0, 0, 0, 0, 0, 9, b'r', b'w', b'c', b't'];
+pub(super) const MARK: [u8; 12] = [1, 7, 0, 0, 0, 0, 0, 9, b'r', b'w', b'c', b't'];
 
 /// This Windows account in a mark, by where it keeps its states.
 fn account() -> [u8; 8] {
@@ -1311,21 +1311,27 @@ mod tests {
     fn what_a_cut_took_out_goes_back_in_its_place() {
         let [a, b, c, d] = [EVERYONE, USERS, GUESTS, EVERY_APP].map(|sid| entry(0, sid, READ, 0));
         let state = |saved: &[&Vec<u8>], written: &[&Vec<u8>]| State {
-            id: [7; 24],
             protected: true,
             saved: saved.iter().copied().cloned().collect(),
             copies: Vec::new(),
             written: written.iter().copied().cloned().collect(),
         };
+        let inherits = || Ok(Vec::new());
         let now = [a.clone(), c.clone(), d.clone()];
-        let (aces, _) = state(&[&a, &b, &c], &[&a, &c]).undone(&now, true);
+        let (aces, _) = state(&[&a, &b, &c], &[&a, &c])
+            .undone(&now, true, inherits)
+            .unwrap();
         assert_eq!(aces, [a.clone(), b.clone(), c.clone(), d.clone()]);
         // Two of them in a row, too.
         let now = [a.clone(), d.clone()];
-        let (aces, _) = state(&[&a, &b, &c], &[&a]).undone(&now, true);
+        let (aces, _) = state(&[&a, &b, &c], &[&a])
+            .undone(&now, true, inherits)
+            .unwrap();
         assert_eq!(aces, [a.clone(), b, c, d]);
         let deny = entry(1, GUESTS, READ, 0);
-        let (aces, _) = state(&[&a], &[]).undone(std::slice::from_ref(&deny), true);
+        let (aces, _) = state(&[&a], &[])
+            .undone(std::slice::from_ref(&deny), true, inherits)
+            .unwrap();
         assert_eq!(aces, [deny, a]);
     }
 

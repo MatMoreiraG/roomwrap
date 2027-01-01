@@ -14,17 +14,32 @@ use crate::Network;
 use crate::Policy;
 use std::path::Path;
 use std::path::PathBuf;
-use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+use windows_sys::Win32::Security::{
+    PROTECTED_DACL_SECURITY_INFORMATION, UNPROTECTED_DACL_SECURITY_INFORMATION,
+};
+use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
 
 /// The ACEs of a path, and whether it is protected.
 type Access = (Vec<Vec<u8>>, bool);
 
-fn access(path: &Path) -> Access {
+fn read(path: &Path) -> Access {
     let file = object::open(path, READ_CONTROL, true).unwrap();
     let (dacl, protected) = unsafe { carve::read_dacl(&file) }.unwrap();
     // No list at all lets everyone in.
     assert!(!dacl.acl.is_null());
     (unsafe { carve::aces(dacl.acl) }.unwrap(), protected)
+}
+
+/// The same without the number in a mark: each run that cuts a path leaves
+/// another.
+fn access(path: &Path) -> Access {
+    let (mut aces, protected) = read(path);
+    for ace in &mut aces {
+        if ace[8..].starts_with(&carve::MARK) {
+            ace.truncate(ace.len() - 16);
+        }
+    }
+    (aces, protected)
 }
 
 /// `work`, bound, with `locked` read-only and `secret` hidden in it.
@@ -33,6 +48,29 @@ struct Tree {
     network: Network,
     /// Names the tree's containers, which a run killed halfway leaves.
     profile: String,
+}
+
+/// Guests may not delete this or anything below.
+const DENY_ABOVE: [u8; 24] = [
+    1, 3, 24, 0, 0, 0, 1, 0, 1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 34, 2, 0, 0,
+];
+/// Nor take it over.
+const DENY_HERE: [u8; 24] = [
+    1, 3, 24, 0, 0, 0, 8, 0, 1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 34, 2, 0, 0,
+];
+
+/// Change what `path` has of its own, as an administrator would.
+fn edit(path: &Path, change: impl FnOnce(&mut Vec<Vec<u8>>)) {
+    let file = object::open(path, READ_CONTROL | WRITE_DAC, true).unwrap();
+    let (mut aces, protected) = read(path);
+    aces.retain(|ace| ace[1] & 0x10 == 0);
+    change(&mut aces);
+    let info = if protected {
+        PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        UNPROTECTED_DACL_SECURITY_INFORMATION
+    };
+    unsafe { carve::write_dacl(&file, &aces, info) }.unwrap();
 }
 
 const PATHS: [&str; 6] = [
@@ -54,6 +92,11 @@ impl Tree {
         let work = dunce::canonicalize(work).unwrap();
         for file in ["a.txt", r"locked\keep.txt", r"secret\key.txt"] {
             std::fs::write(work.join(file), "roomwrap-secret").unwrap();
+        }
+        // Someone is kept out of it, both from above and by name.
+        edit(&work, |aces| aces.insert(0, DENY_ABOVE.to_vec()));
+        for path in ["locked", "secret"] {
+            edit(&work.join(path), |aces| aces.insert(0, DENY_HERE.to_vec()));
         }
         let tree = Self {
             work,
@@ -120,12 +163,13 @@ impl Tree {
         holders
     }
 
-    /// What this process holds, but for `others`, looks like the holds of one
-    /// that died.
+    /// What this process holds, but for `others`, becomes the holds of one
+    /// that died, left for the next run to find.
     fn bury(&self, others: &[PathBuf]) {
-        for holder in self.holders() {
-            if !others.contains(&holder) {
-                std::fs::remove_file(holder).unwrap();
+        for (n, holder) in self.holders().iter().enumerate() {
+            if !others.contains(holder) {
+                let dead = format!("holder-4294963185-1-{n}");
+                std::fs::rename(holder, holder.with_file_name(dead)).unwrap();
             }
         }
     }
@@ -156,13 +200,42 @@ impl Drop for Tree {
     }
 }
 
-/// Whether a path grants something to an app container or a capability that
-/// it did not grant before.
-fn opened(before: &Access, now: &Access) -> bool {
-    now.0.iter().any(|ace| {
-        let sid = ace.get(8..20).unwrap_or_default();
-        sid.get(2..8) == Some(&[0, 0, 0, 0, 0, 15]) && !before.0.contains(ace)
-    })
+/// What makes a path more open `now` than it was `before`, if anything.
+/// A run may take away what lets app containers in, and turn what a path
+/// inherits into its own, but everyone else, those kept out included, has the
+/// access they had, in the same order.
+fn opened(before: &Access, now: &Access) -> Option<String> {
+    let sid = |ace: &[u8]| ace.get(8..20).unwrap_or_default().to_vec();
+    let for_apps = |ace: &[u8]| sid(ace).get(2..8) == Some(&[0, 0, 0, 0, 0, 15]);
+    let unmarked = |access: &'_ Access| -> Vec<Vec<u8>> {
+        let aces = access.0.iter();
+        aces.filter(|ace| sid(ace) != carve::MARK)
+            .cloned()
+            .collect()
+    };
+    let mut left = unmarked(now).into_iter().peekable();
+    for ace in &unmarked(before) {
+        let own = |ace: &[u8]| [&ace[..1], &[ace[1] & !0x10], &ace[2..]].concat();
+        if left.next_if(|now| own(now) == own(ace)).is_none() && !for_apps(ace) {
+            return Some(format!(
+                "{ace:?} is gone or moved, from {before:?} to {now:?}"
+            ));
+        }
+    }
+    left.next().map(|ace| format!("{ace:?} is new, in {now:?}"))
+}
+
+#[test]
+fn losing_a_deny_is_opening_up() {
+    let [above, here] = [DENY_ABOVE, DENY_HERE].map(|ace| ace.to_vec());
+    let mut app = vec![0; 20];
+    app[15] = 15;
+    let access = |aces: &[&Vec<u8>]| (aces.iter().copied().cloned().collect(), true);
+    let before = access(&[&here, &app, &above]);
+    assert_eq!(opened(&before, &access(&[&here, &above])), None);
+    assert!(opened(&before, &access(&[&app, &above])).is_some());
+    assert!(opened(&before, &access(&[&above, &app, &here])).is_some());
+    assert!(opened(&access(&[&here, &above]), &before).is_some());
 }
 
 /// Whichever step of a run fails, or is the last before it is killed, the
@@ -183,8 +256,9 @@ fn a_run_may_fail_at_any_step_beside_another() {
     let tree = Tree::new("failing-beside", Network::Deny);
     let before = tree.access();
     std::thread::scope(|scope| {
-        let script =
-            "for /l %i in (1,1,20000) do @(if exist stop.txt exit 0) & ping -n 1 0 >nul 2>&1";
+        // It goes on trying to read what is hidden.
+        let script = "for /l %i in (1,1,20000) do @(if exist stop.txt exit 0) & \
+                      (type secret\\key.txt >> beside.txt) 2>nul & ping -n 1 0 >nul 2>&1";
         let other = scope.spawn(|| tree.run_script(script));
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let waited = std::time::Instant::now();
@@ -203,6 +277,8 @@ fn a_run_may_fail_at_any_step_beside_another() {
     });
     assert_eq!(tree.access(), before);
     assert_eq!(tree.states(), 0);
+    let read = std::fs::read_to_string(tree.work.join("beside.txt")).unwrap();
+    assert!(!read.contains("roomwrap-secret"), "opened to the other run");
 }
 
 fn fail_at_each_step(tree: &Tree, others: &[PathBuf]) {
@@ -222,7 +298,7 @@ fn fail_at_each_step(tree: &Tree, others: &[PathBuf]) {
                 assert_eq!(result, Ok(0), "{when}");
             }
             for (path, (before, now)) in PATHS.iter().zip(before.iter().zip(tree.access())) {
-                assert!(!opened(before, &now), "{when}: {path} opened up");
+                assert_eq!(opened(before, &now), None, "{when}: {path}");
             }
             tree.bury(others);
             tree.assert_works(&when);
@@ -255,12 +331,67 @@ fn runs_may_fail_one_after_the_other() {
             when += &format!("{step:?} {fault:?} {result:?}; ");
             tree.assert_confined(&when);
             for (before, now) in before.iter().zip(tree.access()) {
-                assert!(!opened(before, &now), "{when}");
+                assert_eq!(opened(before, &now), None, "{when}");
             }
             tree.bury(&[]);
         }
         tree.assert_works(&when);
         assert_eq!(tree.access(), before, "after {when}");
         assert_eq!(tree.states(), 0, "after {when}");
+    }
+}
+
+/// Runs until it is killed, for [`the_next_run_puts_right_what_a_killed_one_left`].
+#[test]
+#[ignore = "helper"]
+fn killed_helper() {
+    let Some(work) = std::env::var_os("ROOMWRAP_TEST_TREE") else {
+        return;
+    };
+    let tree = std::mem::ManuallyDrop::new(Tree {
+        work: work.into(),
+        network: Network::Deny,
+        profile: std::env::var("ROOMWRAP_TEST_PROFILE").unwrap(),
+    });
+    let _ = tree.run_script("for /l %i in (1,0,2) do @ping -n 2 127.0.0.1 >nul 2>&1");
+}
+
+/// A run whose process is really killed, and what someone changed between
+/// that and the next one.
+#[test]
+fn the_next_run_puts_right_what_a_killed_one_left() {
+    let tree = Tree::new("killed", Network::Deny);
+    for changed in [false, true] {
+        let mut before = tree.access();
+        let mut run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["killed_helper", "--ignored", "--nocapture"])
+            .env("ROOMWRAP_TEST_TREE", &tree.work)
+            .env("ROOMWRAP_TEST_PROFILE", &tree.profile)
+            .spawn()
+            .unwrap();
+        let waited = std::time::Instant::now();
+        while tree.holders().len() < 2 {
+            assert!(waited.elapsed().as_secs() < 30 && run.try_wait().unwrap().is_none());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        run.kill().unwrap();
+        run.wait().unwrap();
+        let left = tree.holders();
+        assert_eq!(left.len(), 2, "nothing cleaned up after it");
+        assert_ne!(tree.access(), before);
+        if changed {
+            // Guests may take it over from now on.
+            edit(&tree.work.join("secret"), |aces| {
+                assert_eq!(aces.remove(0), DENY_HERE)
+            });
+            for (path, (aces, _)) in PATHS.iter().zip(&mut before) {
+                let is_deny = |ace: &[u8]| ace[0] == 1 && ace[4..] == DENY_HERE[4..];
+                aces.retain(|ace| !(path.starts_with("secret") && is_deny(ace)));
+            }
+        }
+        tree.assert_works("a kill");
+        assert_eq!(tree.access(), before);
+        assert!(tree.holders().is_empty());
+        assert_eq!(tree.states(), 0);
     }
 }
