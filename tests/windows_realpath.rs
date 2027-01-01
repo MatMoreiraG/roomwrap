@@ -24,6 +24,8 @@ use std::time::Instant;
 
 const ROOMWRAP: &str = env!("CARGO_BIN_EXE_roomwrap");
 const TASK: &str = "roomwrap realpath";
+/// The task of [`as_system`].
+const HELPER: &str = "roomwrap test helper";
 /// Held by whoever changes the permission or the task.
 const LOCK: &str = r"C:\Windows\System32\roomwrap\realpath.lock";
 const LOCK_DIR: &str = r"C:\Windows\System32\roomwrap";
@@ -90,7 +92,9 @@ impl Work {
     fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("roomwrap-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("secret")).unwrap();
+        // New, so nobody else's, even where others can write to TEMP.
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("secret")).unwrap();
         fs::write(dir.join("secret/key.txt"), "secret-content").unwrap();
         Self(dir)
     }
@@ -252,6 +256,9 @@ impl Machine {
 impl Drop for Machine {
     fn drop(&mut self) {
         let _ = Command::new(ROOMWRAP).arg("--disallow-realpath").output();
+        let _ = Command::new("schtasks.exe")
+            .args(["/delete", "/f", "/tn", HELPER])
+            .output();
         set_device_acl(&self.acl);
         let _ = fs::remove_dir_all(LOCK_DIR);
     }
@@ -513,7 +520,6 @@ fn a_permission_that_cannot_be_given_leaves_no_task() {
 /// Runs `script` as SYSTEM, from the lock's folder, which only administrators
 /// can write to. The setup must have run before, since it makes the folder.
 fn as_system(script: &str) {
-    const HELPER: &str = "roomwrap test helper";
     let folder = Path::new(LOCK_DIR);
     let (file, done) = (folder.join("run.ps1"), folder.join("done"));
     let script = format!(
@@ -617,7 +623,7 @@ fn a_setup_that_cannot_be_undone_says_what_may_be_left() {
     };
     let mut script = format!("$allow = $true\n{SCRIPT}").replace("\r\n", "\n");
     for (step, failure) in [
-        ("    Set-Access SetAccessRule\n", "    throw 'not given.'\n"),
+        ("    Set-Access SetAccessRule\n", "    throw 'não dada.'\n"),
         ("$root.DeleteTask($name, 0)", "throw 'not deleted.'"),
     ] {
         assert_eq!(script.matches(step).count(), 1, "{step}");
@@ -629,7 +635,8 @@ fn a_setup_that_cannot_be_undone_says_what_may_be_left() {
             .env_remove("PSModulePath"),
     );
     assert_eq!(out.status.code(), Some(1));
-    let told = "not given. The task 'roomwrap realpath' may still be there, and let runs resolve \
+    // Also in letters that Windows in other languages uses.
+    let told = "não dada. The task 'roomwrap realpath' may still be there, and let runs resolve \
                 paths once Windows starts again: not deleted.";
     assert_eq!(stderr(&out).trim(), told);
     assert!(task_exists());
@@ -814,7 +821,8 @@ fn a_hidden_path_stays_hidden_with_realpath() {
     assert!(granted.status.success());
     for options in [&["--realpath"][..], &[]] {
         let out = read(options);
-        assert!(stderr(&out).contains("Access is denied"));
+        // What `type` ends with when it can't read a file, and roomwrap never does.
+        assert_eq!(out.status.code(), Some(1));
         assert!(!String::from_utf8_lossy(&out.stdout).contains("secret-content"));
     }
     assert_eq!(

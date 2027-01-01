@@ -118,9 +118,14 @@ mod tests {
     }
 
     /// The tests can run as an administrator, and other programs can write to
-    /// their TEMP.
+    /// their TEMP. So does this one, which is why it takes a machine that can
+    /// be thrown away.
     #[test]
     fn the_test_above_runs_nothing_from_temp() {
+        if std::env::var_os("ROOMWRAP_TEST_DISPOSABLE").is_none_or(|set| set != "1") {
+            eprintln!("skipping: see Development in README.md");
+            return;
+        }
         let temp = std::env::temp_dir().join(format!("roomwrap-planted-{}", std::process::id()));
         let folder = temp.join(r"WindowsPowerShell\v1.0");
         std::fs::create_dir_all(&folder).unwrap();

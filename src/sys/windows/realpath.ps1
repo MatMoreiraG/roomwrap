@@ -108,7 +108,9 @@ try {
         }
     }
 } catch {
-    [Console]::Error.WriteLine("$_")
+    # In UTF-8, which roomwrap reads, and not the console's own code page.
+    $told = [Text.Encoding]::UTF8.GetBytes("$_")
+    [Console]::OpenStandardError().Write($told, 0, $told.Length)
     exit 1
 }
 exit 0
