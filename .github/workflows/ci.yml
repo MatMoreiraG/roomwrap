@@ -82,7 +82,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+      # The runner is thrown away after this, so the tests that change the whole machine run too.
       - run: cargo test -- --nocapture
+        env:
+          ROOMWRAP_TEST_DISPOSABLE: 1
       - run: cargo build --release
       - uses: actions/upload-artifact@v4
         with:

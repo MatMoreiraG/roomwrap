@@ -137,6 +137,8 @@ And these are roomwrap's own:
 | `--profile NAME` | Windows: keep one app's permission entries apart from another's. The default is `default` |
 | `--revoke` | Windows: with the path options of earlier runs and no command, remove the permission entries those runs left |
 | `--allow-loopback`, `--disallow-loopback` | Windows: the `localhost` setup below |
+| `--realpath` | Windows: let the command resolve paths, after the setup below |
+| `--allow-realpath`, `--disallow-realpath` | Windows: the setup for programs that resolve paths, below |
 
 ### localhost on Windows
 
@@ -147,6 +149,20 @@ roomwrap --allow-loopback
 ```
 
 Later runs with the network on can then reach `localhost` without administrator rights, up to 16 at a time for each user. Any more still start, without `localhost`. The exemption covers 16 fixed container names on the whole machine and lasts until `roomwrap --disallow-loopback`. If you ship roomwrap with an app, your installer is a good place for this step.
+
+### Programs that resolve paths on Windows
+
+`realpath` fails in an app container ("Access is denied"), even on files the command can read, because Windows keeps app containers from asking which drive letter a disk has. Some programs, like Codex with a `CODEX_HOME`, don't start without it. Run this once from an elevated prompt:
+
+```bat
+roomwrap --allow-realpath
+```
+
+After that, a run with `--realpath` can resolve paths. Other runs stay as they were.
+
+Such a command can also list your disks: their letters, the full paths they are mounted at and their unique IDs. That is enough to recognize the machine, and for a USB disk it includes the maker, model and serial number. It can't open or change anything on them. Under the hood, app containers with one capability, which roomwrap gives only to runs with `--realpath`, may read the attributes of the device that knows (`\\.\MountPointManager`). The capability isn't secret, so another program of yours could start an app container with it too. It would gain nothing, since programs outside a sandbox can already ask the device.
+
+Windows is expected to forget the permission when it restarts, so this also adds a scheduled task, `roomwrap realpath`, that runs as SYSTEM each time Windows starts. If either can't be set up, neither stays, not even one from an earlier time, and roomwrap says if something may be left. `roomwrap --disallow-realpath` removes both, and leaves a small folder, `System32\roomwrap`, that only administrators can open.
 
 ### From Rust
 
@@ -246,7 +262,9 @@ Apple has marked `sandbox-exec` as deprecated. It still works, but a future macO
 cargo test
 ```
 
-On Linux this runs only the unit tests. On Windows and macOS it also runs the end-to-end tests in [tests/windows_sandbox.rs](tests/windows_sandbox.rs) and [tests/macos_sandbox.rs](tests/macos_sandbox.rs), which start real commands and check what happened to the real files.
+On Linux this runs only the unit tests. On Windows and macOS it also runs the end-to-end tests in [tests/windows_sandbox.rs](tests/windows_sandbox.rs), [tests/windows_realpath.rs](tests/windows_realpath.rs) and [tests/macos_sandbox.rs](tests/macos_sandbox.rs), which start real commands and check what happened to the real files.
+
+The Windows tests for `--allow-loopback` and `--allow-realpath` change the whole machine and need an administrator, so they skip unless `ROOMWRAP_TEST_DISPOSABLE` is `1`. CI sets it. Set it only on a machine you can throw away: they put back what they found, but one that is killed halfway doesn't.
 
 You can type-check both backends from Linux:
 
