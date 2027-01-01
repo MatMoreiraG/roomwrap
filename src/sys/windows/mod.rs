@@ -224,8 +224,12 @@ struct RunAcls {
 
 impl Drop for RunAcls {
     fn drop(&mut self) {
+        if self.carves.is_empty() {
+            return;
+        }
+        let lock = carve::Lock::take();
         for c in self.carves.iter().rev() {
-            if let Err(e) = c.restore() {
+            if let Err(e) = c.restore(&lock) {
                 eprintln!(
                     "roomwrap: warning: could not restore the ACL of {}: {e:#}",
                     c.path().display()
@@ -270,17 +274,14 @@ fn run_acls(
             .filter(|(root, _)| root != path && contains(root, path))
             .map(|(_, sid)| sid.as_ptr())
             .collect();
-        let may_skip = above.is_empty();
         let sids: Vec<*mut c_void> = above
             .into_iter()
             .chain(broad.iter().map(Sid::as_ptr))
             .chain(held.iter().copied())
             .collect();
-        if let Some(c) = unsafe { carve::carve(path, pins.id(path), &sids, may_skip) }
-            .map_err(|e| setup_error("cut off", path, e))?
-        {
-            acls.carves.push(c);
-        }
+        let cut = unsafe { carve::carve(path, pins.id(path), &sids) };
+        acls.carves
+            .push(cut.map_err(|e| setup_error("cut off", path, e))?);
     }
     Ok(acls)
 }
@@ -482,6 +483,8 @@ pub(crate) fn run(policy: &Policy, command: &Command) -> Result<ExitCode, Error>
 }
 
 pub(crate) fn revoke(policy: &Policy) -> Result<(), Error> {
+    // Under the lock cuts are taken with, as in `prepare`.
+    let _lock = carve::Lock::take().map_err(|e| Error::Setup(format!("lock: {e:#}")))?;
     let mut failures = Vec::new();
     // A remount leaves a read-only grant, as a read-only rule does.
     let rules = policy
