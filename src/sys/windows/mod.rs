@@ -270,17 +270,14 @@ fn run_acls(
             .filter(|(root, _)| root != path && contains(root, path))
             .map(|(_, sid)| sid.as_ptr())
             .collect();
-        let may_skip = above.is_empty();
         let sids: Vec<*mut c_void> = above
             .into_iter()
             .chain(broad.iter().map(Sid::as_ptr))
             .chain(held.iter().copied())
             .collect();
-        if let Some(c) = unsafe { carve::carve(path, pins.id(path), &sids, may_skip) }
-            .map_err(|e| setup_error("cut off", path, e))?
-        {
-            acls.carves.push(c);
-        }
+        let cut = unsafe { carve::carve(path, pins.id(path), &sids) };
+        acls.carves
+            .push(cut.map_err(|e| setup_error("cut off", path, e))?);
     }
     Ok(acls)
 }

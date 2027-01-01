@@ -45,6 +45,7 @@
 
 use super::object;
 use super::object::Id;
+use super::winutil::to_wide;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
@@ -64,13 +65,16 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::HLOCAL;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Foundation::STILL_ACTIVE;
+use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::ACE_HEADER;
 use windows_sys::Win32::Security::ACL;
 use windows_sys::Win32::Security::ACL_REVISION;
 use windows_sys::Win32::Security::ACL_SIZE_INFORMATION;
 use windows_sys::Win32::Security::AclSizeInformation;
 use windows_sys::Win32::Security::AddAce;
+use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
+use windows_sys::Win32::Security::Authorization::SDDL_REVISION_1;
 use windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT;
 use windows_sys::Win32::Security::Authorization::SetSecurityInfo;
 use windows_sys::Win32::Security::CreatePrivateObjectSecurityEx;
@@ -87,6 +91,7 @@ use windows_sys::Win32::Security::InitializeAcl;
 use windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::SE_DACL_PROTECTED;
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Security::UNPROTECTED_DACL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::{
     SEF_AVOID_OWNER_CHECK, SEF_AVOID_PRIVILEGE_CHECK, SEF_DACL_AUTO_INHERIT,
@@ -98,11 +103,14 @@ use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
 use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
+use windows_sys::Win32::System::Threading::CreateMutexExW;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 use windows_sys::Win32::System::Threading::GetProcessTimes;
 use windows_sys::Win32::System::Threading::OpenProcess;
 use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+use windows_sys::Win32::System::Threading::ReleaseMutex;
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 const INHERITED_ACE: u8 = 0x10;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
@@ -359,7 +367,8 @@ fn read(file: &File) -> Result<Now> {
         if account_ != account() {
             return Err(anyhow!(
                 "a run of another Windows account has it cut off, or was killed while it did; \
-                 run roomwrap on it from that account, or reset its permissions"
+                 run roomwrap on it from that account, or `icacls PATH /reset` takes off all it \
+                 has of its own"
             ));
         }
         mark = Some(number.try_into()?);
@@ -573,12 +582,14 @@ fn held_by_older_version(path: &Path, id: &Id) -> Result<bool> {
             return Ok(true);
         }
         if of.is_some() {
+            let aside = set_aside(&dir.join("state"), &dir)?;
             eprintln!(
                 "roomwrap: warning: an older roomwrap was killed while it had {} cut off from \
-                 what it inherits; `icacls PATH /inheritance:e` lets it inherit again",
-                path.display()
+                 what it inherits; `icacls PATH /inheritance:e` lets it inherit again, and what \
+                 it had of its own is in {}",
+                path.display(),
+                aside.display()
             );
-            set_aside(&dir.join("state"), &dir)?;
         }
     }
     Ok(false)
@@ -715,6 +726,61 @@ impl Lock {
     }
 }
 
+/// A lock on one object that every Windows account shares, held while its DACL
+/// is read and written back. Each account has its own [`Lock`], so without it
+/// two could cut a path at once and the last mark would stand for both.
+struct Shared(HANDLE);
+
+impl Shared {
+    fn take(id: &Id) -> Result<Self> {
+        // SYNCHRONIZE and MUTEX_MODIFY_STATE, for any account of the machine.
+        const USE: u32 = 0x10_0001;
+        let mut attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: 0,
+        };
+        let error = || std::io::Error::last_os_error();
+        let name = to_wide(format!("Global\\roomwrap-cut-{}", object::hex(id)));
+        let handle = unsafe {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                to_wide("D:(A;;0x100001;;;AU)").as_ptr(),
+                SDDL_REVISION_1,
+                &mut attributes.lpSecurityDescriptor,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                return Err(error()).context("lock it");
+            }
+            let handle = CreateMutexExW(&attributes, name.as_ptr(), 0, USE);
+            let failed = handle.is_null().then(error);
+            LocalFree(attributes.lpSecurityDescriptor as HLOCAL);
+            if let Some(e) = failed {
+                return Err(e).context("lock it");
+            }
+            handle
+        };
+        let lock = Self(handle);
+        // An account that died with it let go of it, and left the DACL whole.
+        match unsafe { WaitForSingleObject(handle, 600_000) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(lock),
+            _ => Err(anyhow!(
+                "another Windows account has been changing it for too long"
+            )),
+        }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        unsafe {
+            // Fails harmlessly when it was never got.
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
+}
+
 /// Open the object at `path` to change its DACL, if it is still the one with
 /// `id`.
 fn open_same(path: &Path, id: &Id) -> Result<Option<File>> {
@@ -839,34 +905,36 @@ fn as_explicit(mut ace: Vec<u8>) -> Vec<u8> {
     ace
 }
 
-/// Undo the cut on the object `id` at `path` and forget it, and say whether
+/// What to do about a path whose cut can't be undone.
+fn kept(dir: &Path) -> String {
+    format!(
+        "it stays cut off from what it inherits; `icacls PATH /reset` lets it inherit again, \
+         without what it had of its own; see {}",
+        dir.display()
+    )
+}
+
+/// Undo the cut on the open object at `path` and forget it, and say whether
 /// there was one: without a mark it was undone already, or someone replaced
 /// the whole DACL, and it stays as it is. On any error the state stays where
-/// it is, for a later run or the user to put the path back from.
-fn put_back(path: &Path, id: &Id, dir: &Path) -> Result<bool> {
-    let kept = || {
-        format!(
-            "it stays cut off from what it inherits; see {}",
-            dir.display()
-        )
-    };
-    let file = open_same(path, id)?
-        .ok_or_else(|| anyhow!("it is gone or was replaced since it was cut"))
-        .with_context(kept)?;
-    let now = read(&file)?;
+/// it is, for a later run or the user to put the path back from. The caller
+/// holds the [`Shared`] lock on it.
+fn undo(path: &Path, file: &File, dir: &Path) -> Result<bool> {
+    let kept = || kept(dir);
+    let now = read(file)?;
     if let (Some(aces), Some(_)) = (&now.aces, now.mark) {
         let state = State::load(dir, now.mark)
             .and_then(|state| state.ok_or_else(|| anyhow!("its saved ACEs are gone")))
             .with_context(kept)?;
         let (own, protected) = state
-            .undone(&explicit(aces), now.protected, || inheritable(path, &file))
+            .undone(&explicit(aces), now.protected, || inheritable(path, file))
             .with_context(kept)?;
         let info = if protected {
             PROTECTED_DACL_SECURITY_INFORMATION
         } else {
             UNPROTECTED_DACL_SECURITY_INFORMATION
         };
-        unsafe { write_dacl(&file, &own, info) }
+        unsafe { write_dacl(file, &own, info) }
             .with_context(|| format!("put it back from {}", dir.display()))?;
     }
     // No mark names any of these now. One that can't be removed is of no use
@@ -924,19 +992,13 @@ unsafe fn cut(all: &[Vec<u8>], sids: &[*mut c_void]) -> (Vec<Vec<u8>>, Vec<Vec<u
 /// Take every ACE for `sids` off the object `id` at `path`, inherited or
 /// not, with every grant to another app container, until the returned carve
 /// is restored. The path is cut even when nothing on it lets this run in
-/// now, so a cut above it that another run lets go of can't let this run in
-/// later. Returns `None` only when nothing would change and nothing can come
-/// in: its DACL inherits nothing, or `may_skip` (no rule of this run is
-/// above it) and its DACL can't be changed.
+/// now: a cut above it that another run lets go of can't let this run in
+/// later, and Windows works out again what everything below it inherits, for
+/// what was moved there with the grants of the place it came from.
 ///
 /// # Safety
 /// Every pointer in `sids` must point to a valid SID.
-pub unsafe fn carve(
-    path: &Path,
-    id: &Id,
-    sids: &[*mut c_void],
-    may_skip: bool,
-) -> Result<Option<Carve>> {
+pub unsafe fn carve(path: &Path, id: &Id, sids: &[*mut c_void]) -> Result<Carve> {
     let _lock = Lock::take()?;
     let dir = state_dir(id);
     if held_by_older_version(path, id)? {
@@ -945,11 +1007,12 @@ pub unsafe fn carve(
         ));
     }
     let file = open_same(path, id)?.ok_or_else(|| anyhow!("changed while setting up"))?;
+    let _shared = Shared::take(id)?;
     let mut now = read(&file)?;
     let mut state = State::load(&dir, now.mark);
     if matches!(state, Ok(Some(_))) && live_holders(&dir)?.is_empty() {
         // Left by runs that were killed: put the path back first.
-        put_back(path, id, &dir)?;
+        undo(path, &file, &dir)?;
         now = read(&file)?;
         state = State::load(&dir, now.mark);
     }
@@ -961,29 +1024,26 @@ pub unsafe fn carve(
     let (mut kept, copies) = unsafe { cut(&all, sids) };
     kept.extend_from_slice(&copies);
     let as_cut = kept == all && now.protected;
-    let lets_in = all
-        .iter()
-        .any(|ace| (unsafe { is_for(ace, sids) }) || allows_app_package(ace, &[2, 3]));
-    let fresh = !matches!(state, Ok(Some(_)));
     let state = match state {
-        // Cut already, and nothing on it lets this run in: only hold it. A
-        // state that can't be read stays as it is.
-        Ok(Some(_)) | Err(_) if as_cut => None,
+        // It can't be read, but nothing else changed: hold it as it is.
+        Err(_) if as_cut => None,
         Ok(Some(state)) => {
             // Another run holds the cut: take out this run's capabilities
             // too. Should the path inherit again meanwhile (changed by hand),
             // cut it again.
             let (saved, protected) =
                 state.undone(&explicit(&all), now.protected, || inheritable(path, &file))?;
-            let old = if protected && !state.protected {
-                Vec::new()
+            let copies = if protected && !state.protected {
+                // Kept from inheriting from now on: the copies that stay are
+                // its own, and the others go when the cut is undone.
+                without(&kept, &saved)
             } else {
-                state.copies
+                [state.copies, copies].concat()
             };
             Some(State {
                 protected,
                 saved,
-                copies: [old, copies].concat(),
+                copies,
                 written: kept,
             })
         }
@@ -994,18 +1054,22 @@ pub unsafe fn carve(
         // No state, or a damaged one and a path that is no longer as the cut
         // left it: what it has now is its own.
         none => {
-            if !lets_in && now.protected {
-                // Nothing on it lets this run in, and nothing can come in
-                // from above.
-                return Ok(None);
-            }
-            if let (Err(damage), Some(number)) = (none, now.mark) {
-                let aside = set_aside(&state_file(&dir, &number), &dir)?;
+            if let Some(number) = now.mark {
+                let what = match none {
+                    Err(damage) => {
+                        let aside = set_aside(&state_file(&dir, &number), &dir)?;
+                        format!(
+                            "can't be read ({damage:#}) and are kept as {}",
+                            aside.display()
+                        )
+                    }
+                    Ok(_) => "are gone".to_string(),
+                };
                 eprintln!(
-                    "roomwrap: warning: the saved ACEs of {} can't be read ({damage:#}); the \
-                     ones it has now count as its own, and the file is kept as {}",
-                    path.display(),
-                    aside.display()
+                    "roomwrap: warning: {} was cut off from what it inherits, and its saved ACEs \
+                     {what}; the ones it has now count as its own, and `icacls PATH /reset` lets \
+                     it inherit again",
+                    path.display()
                 );
             }
             Some(State {
@@ -1016,51 +1080,51 @@ pub unsafe fn carve(
             })
         }
     };
-    if let Some(mut state) = state {
-        // Saved whole before the one write that makes it count. Windows
-        // changes what is below the path first and the path last, so a path
-        // with the mark is cut all the way down.
-        let seed = format!("{}-{:?}", holder_name(), std::time::SystemTime::now());
-        let number: Number = *Sha256::digest(seed.as_bytes()).first_chunk().unwrap();
-        state.write(&dir, &number)?;
-        state.written.push(mark(account(), &number));
-        if let Err(e) =
-            unsafe { write_dacl(&file, &state.written, PROTECTED_DACL_SECURITY_INFORMATION) }
-        {
-            if read(&file)?.mark == Some(number) {
+    // The state is saved whole before the one write that makes it count.
+    // Windows changes what is below the path first and the path last, so a
+    // path with the mark is cut all the way down.
+    let (number, mut write) = match &state {
+        Some(state) => {
+            let seed = format!("{}-{:?}", holder_name(), std::time::SystemTime::now());
+            let number: Number = *Sha256::digest(seed.as_bytes()).first_chunk().unwrap();
+            if let Err(e) = state.write(&dir, &number) {
+                let _ = std::fs::remove_file(state_file(&dir, &number));
+                return Err(e).context("save its ACEs");
+            }
+            (number, state.written.clone())
+        }
+        None => (now.mark.context("no mark")?, all),
+    };
+    write.push(mark(account(), &number));
+    if let Err(e) = unsafe { write_dacl(&file, &write, PROTECTED_DACL_SECURITY_INFORMATION) } {
+        if now.mark != Some(number) {
+            if read(&file)?.mark != Some(number) {
+                let _ = std::fs::remove_file(state_file(&dir, &number));
+                let _ = std::fs::remove_dir(&dir);
+            } else if live_holders(&dir)?.is_empty() {
                 // It is cut all the same.
-                if live_holders(&dir)?.is_empty() {
-                    put_back(path, id, &dir)?;
-                }
-                return Err(e);
+                undo(path, &file, &dir)?;
             }
-            let _ = std::fs::remove_file(state_file(&dir, &number));
-            let _ = std::fs::remove_dir(&dir);
-            if fresh && !lets_in && may_skip {
-                // Not ours to change, say a system folder, and nothing of
-                // this run is above it to come in.
-                return Ok(None);
-            }
-            return Err(e);
         }
-        if let Some(old) = now.mark {
-            let _ = std::fs::remove_file(state_file(&dir, &old));
-        }
+        return Err(e);
+    }
+    if let Some(old) = now.mark.filter(|old| *old != number) {
+        let _ = std::fs::remove_file(state_file(&dir, &old));
     }
     let holder = holder_name();
     if let Err(e) = std::fs::write(dir.join(&holder), b"") {
         // Without its file the hold would not count: let go at once.
         if live_holders(&dir)?.is_empty() {
-            put_back(path, id, &dir)?;
+            undo(path, &file, &dir)?;
         }
         return Err(e).context("hold the cut");
     }
-    Ok(Some(Carve {
+    Ok(Carve {
         path: path.to_path_buf(),
         id: *id,
         dir,
         holder,
-    }))
+    })
 }
 
 impl Carve {
@@ -1083,7 +1147,11 @@ impl Carve {
         if !live_holders(&self.dir)?.is_empty() || held_by_older_version(&self.path, &self.id)? {
             return Ok(());
         }
-        if !put_back(&self.path, &self.id, &self.dir)? {
+        let file = open_same(&self.path, &self.id)?
+            .ok_or_else(|| anyhow!("it is gone or was replaced since it was cut"))
+            .with_context(|| kept(&self.dir))?;
+        let _shared = Shared::take(&self.id)?;
+        if !undo(&self.path, &file, &self.dir)? {
             return Err(anyhow!(
                 "someone replaced it during the run; it stays as it is now"
             ));
@@ -1244,9 +1312,7 @@ mod tests {
         /// Cut it for a run that holds `sids`.
         fn cut_for(&self, sids: &[&[u8]]) -> Carve {
             let sids: Vec<*mut c_void> = sids.iter().map(|s| s.as_ptr() as *mut c_void).collect();
-            unsafe { carve(&self.path, &self.id, &sids, false) }
-                .unwrap()
-                .expect("a cut")
+            unsafe { carve(&self.path, &self.id, &sids) }.unwrap()
         }
     }
 
@@ -1578,11 +1644,11 @@ mod tests {
         std::fs::hard_link(&a, &b).unwrap();
         let before = get(&a);
         let id = object::id(&object::open(&a, READ_CONTROL, true).unwrap()).unwrap();
-        let hold = |path: &Path| unsafe { carve(path, &id, &[], false) }.unwrap();
+        let hold = |path: &Path| unsafe { carve(path, &id, &[]) }.unwrap();
         let (first, second) = (hold(&a), hold(&b));
-        first.unwrap().restore().unwrap();
+        first.restore().unwrap();
         assert!(get(&b).1, "opened while the other name was still cut");
-        second.expect("a hold of its own").restore().unwrap();
+        second.restore().unwrap();
         assert_eq!(get(&b), before);
     }
 
@@ -1706,7 +1772,7 @@ mod tests {
     fn an_older_version_never_opens_what_another_run_has_cut() {
         let folder = Folder::new("older");
         let older = older_hold(&folder.id, &holder_name());
-        let cut = || unsafe { carve(&folder.path, &folder.id, &[], true) };
+        let cut = || unsafe { carve(&folder.path, &folder.id, &[]) };
         let before = get(&folder.path);
         assert!(cut().is_err());
         assert_eq!(get(&folder.path), before);
@@ -1736,7 +1802,7 @@ mod tests {
         let theirs = mark([7; 8], &[9; 16]);
         set(&folder.path, &[entry(0, EVERYONE, FULL, 0), theirs], true);
         let before = get(&folder.path);
-        assert!(unsafe { carve(&folder.path, &folder.id, &[], true) }.is_err());
+        assert!(unsafe { carve(&folder.path, &folder.id, &[]) }.is_err());
         assert_eq!(get(&folder.path), before);
     }
 
@@ -1769,6 +1835,60 @@ mod tests {
         assert!(!now.contains(&users) && !now.contains(&guests));
         // All but those two and the mark: what stands for CREATOR OWNER too.
         assert_eq!(now.len(), all - 3);
+    }
+
+    /// The same when another run cut it again in between.
+    #[test]
+    fn what_the_folder_above_took_off_between_two_cuts_does_not_stay() {
+        let folder = Folder::new("above-between");
+        let [users, guests] = [USERS, GUESTS].map(|sid| entry(0, sid, READ, BELOW));
+        let all = entry(0, EVERYONE, FULL, BELOW);
+        set(&folder.parent, &[all.clone(), users.clone(), guests], true);
+        let first = folder.cut();
+        edit(&folder.path, |aces| aces.retain(|ace| *ace != users));
+        set(&folder.parent, &[all.clone(), users], true);
+        let second = folder.cut();
+        // Something else on it, so that it isn't just as the cut left it.
+        let more = entry(0, EVERYONE, READ, 0);
+        edit(&folder.path, |aces| aces.push(more.clone()));
+        first.restore().unwrap();
+        second.restore().unwrap();
+        assert_eq!(get(&folder.path), (vec![all, more], true));
+    }
+
+    /// What is moved into a folder keeps the grants of where it came from
+    /// until something makes Windows work them out again.
+    #[test]
+    fn a_cut_covers_what_was_moved_in_before_it() {
+        let folder = Folder::new("moved");
+        set(&folder.path, &[entry(0, EVERYONE, FULL, BELOW)], true);
+        let capability = entry(0, CAPABILITY, READ, BELOW);
+        let all = entry(0, EVERYONE, FULL, BELOW);
+        set(&folder.parent, &[all, capability], true);
+        let other = folder.cut();
+        let (from, to) = (folder.parent.join("x"), folder.path.join("x"));
+        std::fs::write(&from, "x").unwrap();
+        std::fs::rename(&from, &to).unwrap();
+        let lets_in = || get(&to).0.iter().any(|ace| allows_app_package(ace, &[3]));
+        assert!(lets_in(), "nothing to test");
+        let held = folder.cut_for(&[CAPABILITY]);
+        assert!(!lets_in());
+        held.restore().unwrap();
+        other.restore().unwrap();
+    }
+
+    /// Two accounts can't both find a path uncut and cut it.
+    #[test]
+    fn a_cut_waits_for_another_account_to_finish_its_own() {
+        let folder = Folder::new("shared-lock");
+        let theirs = Shared::take(&folder.id).unwrap();
+        let (path, id) = (folder.path.clone(), folder.id);
+        let cutting = std::thread::spawn(move || unsafe { carve(&path, &id, &[]) }.is_err());
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!cutting.is_finished());
+        edit(&folder.path, |aces| aces.push(mark([7; 8], &[9; 16])));
+        drop(theirs);
+        assert!(cutting.join().unwrap(), "refused, now that it can see it");
     }
 
     /// A run killed at any point leaves what the next one needs to put the

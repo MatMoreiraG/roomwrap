@@ -216,7 +216,7 @@ There are no limits on CPU, memory or disk. The sandbox also shares the kernel w
 
 Binding changes permissions on your real files. The first bind of a large folder can take a while, and you can't bind a path whose permissions you can't change. Network paths are refused.
 
-If roomwrap is killed during a run, a hidden or read-only path inside a bind can stay cut off from its inherited permissions. The next run that cuts the same path repairs it, or you can run `icacls PATH /inheritance:e`. If the saved permissions can't be read, the path stays cut off and roomwrap tells you where the file is. While a run has a path cut off, its permissions also show an unknown account that starts with `S-1-9`: that is roomwrap's mark, and it gives nobody access. Two Windows accounts can't have the same path cut off at once; the second run stops with an error.
+If roomwrap is killed during a run, a hidden or read-only path inside a bind can stay cut off from its inherited permissions. The next run that cuts the same path repairs it, or you can run `icacls PATH /inheritance:e`. If the saved permissions can't be read, the path stays cut off and roomwrap tells you where the file is. While a run has a path cut off, its permissions also show an unknown account that starts with `S-1-9`: that is roomwrap's mark, and it gives nobody access. Two Windows accounts can't have the same path cut off at once; the second run stops with an error, also after a run of the first was killed. A run from the first account repairs the path then, or `icacls PATH /reset`, which takes off whatever permissions the path has of its own.
 
 While one run hides a path or makes it read-only inside a bind, other runs can lose the access they inherited there.
 
